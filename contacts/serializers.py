@@ -1,6 +1,7 @@
 from rest_framework import serializers
 from .models import Contact, ContactCardExtraction, WorkplaceVerificationSuggestion
-from deals.models import Deal
+from contacts.services.external_directory import internal_email
+from contacts.services.directory_deals import linked_deals
 from deals.services.contact_linking import sync_contact_deal_links, sync_primary_contact_bank
 from contacts.services.banker_analytics import conversion_rate
 
@@ -16,10 +17,14 @@ class ContactSerializer(serializers.ModelSerializer):
     linked_deals = serializers.SerializerMethodField()
     linked_deals_payload = ContactLinkedDealSerializer(many=True, write_only=True, required=False)
 
+    def validate_email(self, value):
+        if internal_email(value):
+            raise serializers.ValidationError("Use an external contact address.")
+        return value
+
     def get_linked_deals(self, obj):
-        deals = Deal.objects.filter(primary_contact=obj).select_related('bank')
-        additional = Deal.objects.filter(additional_contacts=obj).select_related('bank')
-        combined = list(deals) + [deal for deal in additional if deal.id not in {item.id for item in deals}]
+        user = getattr(self.context.get("request"), "user", None)
+        combined = list(linked_deals(user, obj.pk).select_related('bank'))
         combined.sort(
             key=lambda deal: deal.received_at or deal.created_at.date(),
             reverse=True,

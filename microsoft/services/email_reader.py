@@ -16,6 +16,7 @@ from django.db import transaction
 from .graph_service import GraphAPIService
 from .email_html_sanitizer import EmailHtmlSanitizer
 from ..models import EmailAccount, Email
+from contacts.services.external_directory import internal_email, staff_addresses
 from contacts.models import Contact
 
 logger = logging.getLogger(__name__)
@@ -196,11 +197,12 @@ class EmailReaderService:
         for cc in cc_data:
             recipients.append(cc.get('emailAddress', {}))
             
+        internal = staff_addresses()
         for r in recipients:
             email = r.get('address')
             name = r.get('name')
             
-            if email and '@' in email:
+            if email and '@' in email and not internal_email(email, internal):
                 # Check if contact already exists
                 if not Contact.objects.filter(email__iexact=email).exists():
                     try:

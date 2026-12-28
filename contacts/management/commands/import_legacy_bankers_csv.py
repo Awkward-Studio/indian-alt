@@ -3,6 +3,7 @@ import argparse
 from django.core.management.base import BaseCommand
 from django.db import transaction
 from banks.models import Bank
+from contacts.services.external_directory import external_contacts, internal_email, staff_addresses
 from contacts.models import Contact
 
 class Command(BaseCommand):
@@ -13,6 +14,8 @@ class Command(BaseCommand):
         parser.add_argument('--dry-run', action='store_true', help='Show what would be imported without writing to the database')
 
     def handle(self, *args, **options):
+        internal = staff_addresses()
+        external = external_contacts(internal)
         file_path = options['file']
         dry_run = options['dry_run']
 
@@ -54,6 +57,8 @@ class Command(BaseCommand):
                         # 4. Create or Update Contact
                         email = (row.get('Email') or '').strip()
                         if email == '-': email = None
+                        if internal_email(email, internal):
+                            continue
 
                         contact_data = {
                             'name': contact_name,
@@ -74,7 +79,7 @@ class Command(BaseCommand):
                         if email:
                             contact = Contact.objects.filter(email=email).first()
                         if not contact:
-                            contact = Contact.objects.filter(name=contact_name, bank=bank).first()
+                            contact = external.filter(name=contact_name, bank=bank).first()
 
                         if dry_run:
                             action = "Update" if contact else "Create"

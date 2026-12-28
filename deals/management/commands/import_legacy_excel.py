@@ -8,6 +8,7 @@ from django.contrib.auth.models import User
 from deals.models import Deal, DealFieldProvenance, DealStatus
 from deals.statuses import normalize_deal_status
 from deals.services.field_provenance import record_deal_field_changes
+from contacts.services.external_directory import external_contacts, internal_email, staff_addresses
 from contacts.models import Contact
 from banks.models import Bank
 from accounts.models import Profile
@@ -35,6 +36,8 @@ class Command(BaseCommand):
                 self.process_deals(deal_file, dry_run)
 
     def process_bankers(self, file_path, dry_run):
+        internal = staff_addresses()
+        external = external_contacts(internal)
         self.stdout.write(f"\n>>> Processing Bankers from: {file_path}")
         try:
             df = pd.read_excel(file_path)
@@ -60,6 +63,8 @@ class Command(BaseCommand):
 
                     email = str(row.get('Email', '')).strip()
                     if email == 'nan' or email == '-': email = None
+                    if internal_email(email, internal):
+                        continue
 
                     # Sector coverage as list
                     sectors_raw = str(row.get('Sector Coverage', ''))
@@ -88,7 +93,7 @@ class Command(BaseCommand):
                     if email:
                         contact = Contact.objects.filter(email=email).first()
                     if not contact:
-                        contact = Contact.objects.filter(name=contact_name, bank=bank).first()
+                        contact = external.filter(name=contact_name, bank=bank).first()
 
                     if dry_run:
                         action = "Update" if contact else "Create"
@@ -112,6 +117,8 @@ class Command(BaseCommand):
             self.stdout.write(self.style.ERROR(f"Error processing bankers: {e}"))
 
     def process_deals(self, file_path, dry_run):
+        internal = staff_addresses()
+        external = external_contacts(internal)
         self.stdout.write(f"\n>>> Processing Deals from: {file_path}")
         try:
             df = pd.read_excel(file_path)
@@ -224,8 +231,8 @@ class Command(BaseCommand):
                         if contact_names_raw and contact_names_raw != 'nan' and contact_names_raw != '-':
                             names = [n.strip() for n in contact_names_raw.replace(';', ',').split(',') if n.strip()]
                             for name in names:
-                                contact = Contact.objects.filter(name__icontains=name).first() or \
-                                          Contact.objects.filter(email__icontains=name).first()
+                                contact = external.filter(name__icontains=name).first() or \
+                                          external.filter(email__icontains=name).first()
                                 if contact:
                                     deal.additional_contacts.add(contact)
                                 else:

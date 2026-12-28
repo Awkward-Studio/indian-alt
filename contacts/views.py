@@ -7,8 +7,9 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.decorators import action
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
-from django.db.models import Count, DateField, F, Max, Q
-from django.db.models.functions import Cast, Coalesce
+from django.db.models import Q
+from contacts.services.external_directory import external_contacts, internal_email
+from contacts.services.directory_deals import with_deal_activity
 from django_filters.rest_framework import DjangoFilterBackend
 from django_filters import FilterSet, CharFilter
 from drf_spectacular.utils import extend_schema_view, extend_schema
@@ -65,9 +66,9 @@ class ContactCardExtractionViewSet(viewsets.ModelViewSet):
             'phone': phone_match.group(0).strip() if phone_match else '',
             'contact_type': 'OTHER',
         }
-        match = Contact.objects.filter(email__iexact=data['email']).first() if data['email'] else None
+        match = external_contacts().filter(email__iexact=data['email']).first() if data['email'] else None
         if not match and data['phone']:
-            match = Contact.objects.filter(phone=data['phone']).first()
+            match = external_contacts().filter(phone=data['phone']).first()
         extraction = ContactCardExtraction.objects.create(created_by=request.user, file_name=uploaded.name, file_size=uploaded.size, raw_text=text, extracted_data=data, matched_contact=match)
         return Response(self.get_serializer(extraction).data, status=201)
 
@@ -76,7 +77,11 @@ class ContactCardExtractionViewSet(viewsets.ModelViewSet):
         extraction = self.get_object()
         data = request.data.get('extracted_data') or extraction.extracted_data
         contact_id = request.data.get('contact_id') or extraction.matched_contact_id
-        contact = Contact.objects.filter(id=contact_id).first() if contact_id else None
+        if internal_email(data.get('email')):
+            raise ValidationError({'email': 'Use an external contact address.'})
+        contact = external_contacts().filter(id=contact_id).first() if contact_id else None
+        if contact_id and not contact:
+            raise ValidationError({'contact_id': 'Select an external contact.'})
         allowed = {key: data.get(key) for key in ('name', 'email', 'phone', 'designation', 'contact_type') if key in data}
         if contact:
             for key, value in allowed.items():
@@ -89,7 +94,7 @@ class ContactCardExtractionViewSet(viewsets.ModelViewSet):
         extraction.matched_contact = contact
         extraction.status = ContactCardExtraction.Status.COMPLETED
         extraction.save(update_fields=['extracted_data', 'matched_contact', 'status', 'updated_at'])
-        return Response({'extraction': self.get_serializer(extraction).data, 'contact': ContactSerializer(contact).data})
+        return Response({'extraction': self.get_serializer(extraction).data, 'contact': ContactSerializer(contact, context={"request": request}).data})
 
 
 class ContactFilterSet(FilterSet):
@@ -103,6 +108,12 @@ class ContactFilterSet(FilterSet):
         return queryset.filter(sector_coverage__icontains=value.strip())
 
     def filter_designation(self, queryset, _name, value):
+        from django.db.models.functions import Trim
+
+        if value == "missing:":
+            return queryset.annotate(title=Trim("designation")).filter(Q(title="") | Q(title__isnull=True))
+        if value.startswith("exact:"):
+            return queryset.annotate(title=Trim("designation")).filter(title__iexact=value[6:].strip())
         normalized = value.strip().lower()
         if normalized == 'md':
             return queryset.filter(
@@ -159,14 +170,16 @@ class ContactFilterSet(FilterSet):
 )
 class ContactViewSet(ErrorHandlingMixin, viewsets.ModelViewSet):
     # select_related prevents N+1 queries when accessing bank.name
-    queryset = (
-        Contact.objects.select_related('bank')
-        .prefetch_related('primary_deals', 'additional_deals')
-        .annotate(
-            deal_count=Count('primary_deals', distinct=True),
-            last_deal_date=Max(Coalesce('primary_deals__received_at', Cast(F('primary_deals__created_at'), output_field=DateField()), output_field=DateField())),
-        )
-    )
+    queryset = Contact.objects.select_related('bank')
+
+    def get_queryset(self):
+        contacts = super().get_queryset()
+        if self.action == 'list':
+            return with_deal_activity(external_contacts().select_related("bank"), self.request.user)
+        if self.action == "workplace_verification":
+            return external_contacts().select_related("bank")
+        return contacts
+
     permission_classes = [IsAuthenticated]
     filter_backends = [DjangoFilterBackend, filters.SearchFilter, filters.OrderingFilter]
     search_fields = [
@@ -185,6 +198,12 @@ class ContactViewSet(ErrorHandlingMixin, viewsets.ModelViewSet):
         if self.action == 'list':
             return ContactListSerializer
         return ContactSerializer
+
+    @action(detail=False, methods=["get"])
+    def designations(self, request):
+        titles = external_contacts().order_by().values_list("designation", flat=True).distinct()
+        choices = sorted({title.strip() for title in titles if title and title.strip()})
+        return Response(sorted({t.lower(): t for t in choices}.values(), key=str.lower))
 
     def _can_review_workplace(self, request, contact):
         user = request.user

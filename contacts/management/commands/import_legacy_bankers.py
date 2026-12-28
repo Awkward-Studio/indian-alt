@@ -2,6 +2,7 @@ import csv
 import os
 from django.core.management.base import BaseCommand
 from banks.models import Bank
+from contacts.services.external_directory import external_contacts, internal_email, staff_addresses
 from contacts.models import Contact
 from deals.models import Deal
 
@@ -26,6 +27,8 @@ class Command(BaseCommand):
         parser.add_argument('csv_file', type=str, help='Path to the legacy banker CSV file')
 
     def handle(self, *args, **options):
+        internal = staff_addresses()
+        external = external_contacts(internal)
         csv_file_path = options['csv_file']
         if not os.path.exists(csv_file_path):
             self.stdout.write(self.style.ERROR(f"File not found: {csv_file_path}"))
@@ -51,13 +54,15 @@ class Command(BaseCommand):
                     continue
 
                 email = row.get('Email', '').strip()
+                if internal_email(email, internal):
+                    continue
                 
                 # Deduplicate contact
                 contact = None
                 if email:
                     contact = Contact.objects.filter(email__iexact=email).first()
                 if not contact:
-                    contact = Contact.objects.filter(name__iexact=contact_name, bank=bank).first()
+                    contact = external.filter(name__iexact=contact_name, bank=bank).first()
 
                 # Sector coverage mapping
                 raw_sectors = row.get('Sector Coverage', '')

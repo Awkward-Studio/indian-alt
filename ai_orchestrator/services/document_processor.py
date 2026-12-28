@@ -444,7 +444,10 @@ class DocumentProcessorService:
             response.raise_for_status()
             data = response.json()
             if os.path.splitext(filename)[1].lower() == '.pdf':
+                from .pdf_coverage import check_pdf
                 data = self._retry_pdf_pages(file_content, filename, data, headers, timeout_val, hint, prompt)
+                if not page_limit and file_content.startswith(b"%PDF"):
+                    check_pdf(file_content, data)
             return self._normalize_remote_result(data, filename)
         except Exception as e:
             logger.warning("[DOC-PROC] Remote extraction failed for %s: %s", filename, e)

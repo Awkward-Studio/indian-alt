@@ -1,0 +1,78 @@
+--- a/bulk_1_extract.py
++++ b/bulk_1_extract.py
+@@ -19,2 +19,3 @@
+
++from ai_orchestrator.services.pdf_coverage import check_pdf
+ import fitz # PyMuPDF for local splitting
+@@ -541,2 +542,4 @@
+         return "failed", f"transcription_status:{status}"
++    if "pdf_incomplete" in flags or (status == "partial" and metadata.get("pdf_pages_checked")):
++        return "failed", "pdf_incomplete"
+     if status == "partial" and not is_meaningful_text(text):
+@@ -637,3 +640,4 @@
+         part_data = load_json(chunk_cache_path)
+-        return start_idx, extracted_text(part_data), True
++        if (part_data.get("render_metadata") or {}).get("pdf_pages_checked") == end_idx - start_idx:
++            return start_idx, extracted_text(part_data), True
+     if chunk_cache_path.exists():
+@@ -658,3 +662,6 @@
+     )
++    check_pdf(chunk_bytes, part_data, start_idx)
+     write_json(chunk_cache_path, part_data)
++    if is_empty_or_error_result(part_data):
++        raise ValueError(f"Incomplete PDF window {chunk_label}")
+     return start_idx, extracted_text(part_data), False
+@@ -772,2 +779,4 @@
+                 result = process_chunk_with_heartbeat(content, file_name, doc_proc, session, OCR_TIMEOUT, OCR_PAGE_LIMIT, progress=progress)
++                if ext == ".pdf":
++                    check_pdf(content, result)
+                 finalize_extraction_result(result, file_info, deal_name, content_len)
+--- a/bulk_2_normalize.py
++++ b/bulk_2_normalize.py
+@@ -2829,2 +2829,5 @@
+
++from ai_orchestrator.services.pdf_coverage import preserve_pdf_segment
++
++
+ def part_worker_firehose(task_queue, vllm_config, session, doc_lookup):
+@@ -2871,2 +2874,7 @@
+                 if part_path.exists() and part_path.stat().st_size > 0 and not task.get("force_redo"):
++                    if fname.lower().endswith((".pdf", ".pdf.json")):
++                        cached = part_path.read_text()
++                        checked = preserve_pdf_segment(fname, task['segment'], cached)
++                        if cached != checked:
++                            part_path.write_text(checked)
+                     if VERBOSE_SEGMENT_LOGS:
+@@ -2883,3 +2891,6 @@
+                             cleaned = cleanup_segment_with_retry(task['segment'], vllm_config, session)
+-                            with open(part_path, 'w') as f: f.write(cleaned)
++                            checked = preserve_pdf_segment(fname, task['segment'], cleaned)
++                            if checked != cleaned:
++                                phase2_log(f"    [PRESERVE] {fname} part {task['part_idx']+1} lost PDF content")
++                            part_path.write_text(checked)
+                             elapsed = time.time() - gpu_start_time
+@@ -3002,2 +3013,4 @@
+         source_metadata = build_source_metadata(data)
++        if f_path.name.lower().endswith(".pdf.json"):
++            source_metadata["transcription_status"] = data.get("transcription_status")
+         flags = quality_flags(data)
+--- a/bulk_sync_synthesis.py
++++ b/bulk_sync_synthesis.py
+@@ -427,3 +427,11 @@
+
+-def infer_transcription_status(normalized_text):
++def infer_transcription_status(normalized_text, metadata=None):
++    metadata = metadata or {}
++    if metadata.get("transcription_status") == "failed":
++        return TranscriptionStatus.FAILED
++    if normalized_text and (metadata.get("transcription_status") == "partial"
++                            or metadata.get("pdf_low_coverage_pages")
++                            or metadata.get("unreadable_pages") or metadata.get("pending_pages")
++                            or metadata.get("pdf_empty_window_count")):
++        return TranscriptionStatus.PARTIAL
+     return TranscriptionStatus.COMPLETE if normalize_placeholder(normalized_text) else TranscriptionStatus.FAILED
+@@ -528,3 +536,3 @@
+             "extraction_mode": normalize_extraction_mode(artifact.get("extraction_mode")),
+-            "transcription_status": infer_transcription_status(normalized_text),
++            "transcription_status": infer_transcription_status(normalized_text, raw_artifact.get("source_metadata")),
+             "chunking_status": ChunkingStatus.NOT_CHUNKED,

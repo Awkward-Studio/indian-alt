@@ -262,6 +262,50 @@ class ContactDirectoryAPITests(TestCase):
             [str(self.md.id)],
         )
 
+    def test_custom_title(self):
+        detail = reverse("contact-detail", args=[self.md.pk])
+        self.assertEqual(self.client.patch(detail, {"designation": "Group VP"}).status_code, 200)
+        self.assertEqual(self.client.get(detail).data["designation"], "Group VP")
+        Contact.objects.create(name="Another", designation="Group V.P.")
+        Contact.objects.create(name="Missing", designation="   ")
+        options = self.client.get(reverse("contact-designations")).data
+        self.assertTrue({"Group VP", "Group V.P."}.issubset(options))
+        def names(value):
+            rows = self.client.get(reverse("contact-list"), {"designation": value}).data["results"]
+            return [r["name"] for r in rows]
+        self.assertIn("Missing", names("missing:"))
+        self.assertEqual(names("exact:group vp"), [self.md.name])
+
+    def test_directory_matches_history_through_role_changes(self):
+        person = self.vp
+        detail = reverse("contact-detail", args=[person.pk])
+        def check(expected):
+            rows = self.client.get(reverse("contact-list"), {"ordering": "-deal_count"}).data["results"]
+            item = next(r for r in rows if r["id"] == str(person.id))
+            history = self.client.get(detail).data["linked_deals"]
+            self.assertEqual(item["deal_count"], expected)
+            self.assertEqual(len(history), expected)
+            self.assertEqual(item["last_deal_date"], history[0]["activity_date"] if history else None)
+        check(0)
+        one, two = Deal.objects.filter(primary_contact=self.md)[:2]
+        one.additional_contacts.add(person)
+        check(1)
+        two.primary_contact = person
+        two.save()
+        two.additional_contacts.add(person, self.director)
+        check(2)
+        self.assertEqual(self.client.patch(detail, {"linked_deals_payload": []}, format="json").status_code, 200)
+        check(0)
+        self.assertTrue(two.additional_contacts.filter(pk=self.director.pk).exists())
+
+    def test_disabled_profile_sees_no_deal_history_or_counts(self):
+        user = User.objects.create_user(username="disabled-directory")
+        Profile.objects.update_or_create(user=user, defaults={"is_disabled": True, "email":"disabled@example.test"})
+        self.client.force_authenticate(user)
+        rows = self.client.get(reverse("contact-list")).data["results"]
+        self.assertTrue(all(r["deal_count"] == 0 and not r["last_deal_date"] for r in rows))
+        self.assertEqual(self.client.get(reverse("contact-detail", args=[self.md.pk])).data["linked_deals"], [])
+
     def test_live_deal_count_is_returned_and_sortable(self):
         response = self.client.get(
             reverse("contact-list"),

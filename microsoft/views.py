@@ -268,6 +268,8 @@ class EmailViewSet(EmailIngestionActions, ErrorHandlingMixin, viewsets.ReadOnlyM
         """Process all existing emails to extract contacts."""
         try:
             from contacts.models import Contact
+            from contacts.services.external_directory import internal_email, staff_addresses
+            internal = staff_addresses()
             emails = Email.objects.all()
             new_count = 0
             
@@ -279,6 +281,8 @@ class EmailViewSet(EmailIngestionActions, ErrorHandlingMixin, viewsets.ReadOnlyM
                 for addr in addresses:
                     if not addr or '@' not in addr: continue
                     addr_lower = addr.lower().strip()
+                    if internal_email(addr_lower, internal):
+                        continue
                     
                     if not Contact.objects.filter(email__iexact=addr_lower).exists():
                         try:

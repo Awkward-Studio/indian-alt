@@ -107,6 +107,7 @@ class Industry(models.Model):
     context = models.TextField(blank=True, default="", help_text="Analyst notes, thesis, and investment context")
     research_instructions = models.TextField(blank=True, default="")
     preferred_domains = models.JSONField(default=list, blank=True)
+    market_figures = models.JSONField(default=list, blank=True)
     market_size = models.CharField(max_length=255, blank=True, default="")
     growth_rate = models.CharField(max_length=255, blank=True, default="")
     classification_status = models.CharField(max_length=30, default="AUTO_CHECKED")

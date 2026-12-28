@@ -136,6 +136,7 @@ class DealSummaryForIndustrySerializer(serializers.ModelSerializer):
 
 
 class IndustryListSerializer(serializers.ModelSerializer):
+    market_figures = serializers.JSONField(read_only=True)
     deals_count = serializers.IntegerField(read_only=True)
     documents_count = serializers.IntegerField(read_only=True)
     news_count = serializers.IntegerField(read_only=True)
@@ -144,14 +145,44 @@ class IndustryListSerializer(serializers.ModelSerializer):
     class Meta:
         model = Industry
         fields = [
-            "id", "name", "parent", "parent_name", "overview", "context", "research_instructions", "preferred_domains", "market_size", "growth_rate",
+            "id", "name", "parent", "parent_name", "overview", "context", "research_instructions", "preferred_domains", "market_size", "market_figures", "growth_rate",
             "classification_status", "classification_basis", "research_status", "last_researched_at", "research_error",
             "summary_status", "summary_error", "summary_sources", "last_summarized_at",
             "deals_count", "documents_count", "news_count", "created_at", "updated_at",
         ]
 
 
+class MarketFigureSerializer(serializers.Serializer):
+    geography = serializers.ChoiceField(choices=["India", "Global"])
+    value = serializers.RegexField(r"^\d+(?:\.\d+)?$", max_length=32)
+    currency = serializers.RegexField(r"^[A-Z]{3}$")
+    scale = serializers.ChoiceField(choices=["units", "lakh", "crore", "million", "billion", "trillion"])
+    period = serializers.CharField(max_length=80, allow_blank=True, default="")
+    status = serializers.ChoiceField(choices=["Actual", "Estimate", "Forecast", "Unknown"])
+    source = serializers.CharField(max_length=255)
+    url = serializers.URLField(max_length=2048)
+    published = serializers.CharField(allow_blank=True, default="")
+
+    def validate_url(self, value):
+        if not value.startswith(("https://", "http://")):
+            raise serializers.ValidationError("Use an HTTP or HTTPS source.")
+        return value
+
+    def validate_published(self, value):
+        if value:
+            return serializers.DateField().run_validation(value).isoformat()
+        return value
+
+
 class IndustryDetailSerializer(serializers.ModelSerializer):
+    market_figures = serializers.ListField(child=serializers.DictField(), required=False, max_length=24)
+
+    def validate_market_figures(self, rows):
+        # Each row replaces a complete observation, even in a partial industry update.
+        figures = MarketFigureSerializer(data=rows, many=True)
+        figures.is_valid(raise_exception=True)
+        return figures.validated_data
+
     def validate_preferred_domains(self, values):
         from urllib.parse import urlparse
         import re
@@ -182,7 +213,7 @@ class IndustryDetailSerializer(serializers.ModelSerializer):
     class Meta:
         model = Industry
         fields = [
-            "id", "name", "parent", "parent_name", "overview", "context", "research_instructions", "preferred_domains", "market_size", "growth_rate",
+            "id", "name", "parent", "parent_name", "overview", "context", "research_instructions", "preferred_domains", "market_size", "market_figures", "growth_rate",
             "classification_status", "classification_basis", "research_status", "last_researched_at", "research_error",
             "summary_status", "summary_error", "summary_sources", "last_summarized_at",
             "documents", "news_articles", "deals", "sub_industries", "deals_count", "created_at", "updated_at",

@@ -3,6 +3,7 @@
 from django.db import transaction
 
 from accounts.models import Profile
+from contacts.services.external_directory import internal_email
 from contacts.models import Contact
 from deals.models import DealFieldProvenance
 from deals.services.contact_linking import sync_deal_contact_links
@@ -59,7 +60,7 @@ class EmailDealRelationshipService:
         if deal.primary_contact_id and not overwrite:
             return deal.primary_contact
         originator = EmailThreadOriginatorResolver.resolve(cls._thread(email))
-        if not originator:
+        if not originator or internal_email(originator.address):
             return None
 
         contact = Contact.objects.filter(email__iexact=originator.address).first()

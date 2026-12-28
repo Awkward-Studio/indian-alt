@@ -4,6 +4,7 @@ from django.db.models import Count, DateField, F, Max, Q, QuerySet
 from django.db.models.functions import Cast, Coalesce, Greatest
 
 from banks.models import Bank
+from contacts.services.external_directory import external_contacts
 from contacts.models import Contact
 from deals.models import Deal, DealStatus
 
@@ -24,7 +25,7 @@ def _effective_deal_date(prefix: str):
 def banker_analytics_queryset() -> QuerySet[Contact]:
     """Return sourcing metrics where only the primary banker receives credit."""
     return (
-        Contact.objects.select_related("bank")
+        external_contacts().select_related("bank")
         .annotate(
             total_deals_introduced=Count("primary_deals", distinct=True),
             active_mandates=Count(
@@ -67,7 +68,7 @@ def bank_analytics_queryset() -> QuerySet[Bank]:
     """Return deal sourcing metrics grouped by the bank linked on each deal."""
     return (
         Bank.objects.annotate(
-            banker_count=Count("contacts", distinct=True),
+            banker_count=Count("contacts", filter=Q(contacts__in=external_contacts()), distinct=True),
             total_deals_introduced=Count("deals", distinct=True),
             active_mandates=Count(
                 "deals",

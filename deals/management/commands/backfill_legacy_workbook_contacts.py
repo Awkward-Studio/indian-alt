@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 import sys
 from pathlib import Path
+from contacts.services.external_directory import internal_email, staff_addresses
 
 from openpyxl import load_workbook
 
@@ -16,7 +17,7 @@ from deals.services.contact_linking import sync_deal_contact_links
 DEFAULT_SOURCE_DIR = Path("data/legacy_dms_files")
 DEFAULT_WORKBOOKS = ["3. Fund III.xlsx"]
 EMAIL_RE = re.compile(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", re.IGNORECASE)
-SKIP_EMAIL_DOMAINS = {"india-alt.com"}
+
 
 
 def clean_value(value) -> str:
@@ -28,14 +29,13 @@ def clean_value(value) -> str:
     return text
 
 
-def extract_emails(text: str) -> list[str]:
+def extract_emails(text: str, addresses=None) -> list[str]:
     if not text:
         return []
     seen: list[str] = []
     for email in EMAIL_RE.findall(text):
         normalized = email.strip().lower()
-        domain = normalized.rsplit("@", 1)[-1] if "@" in normalized else ""
-        if domain in SKIP_EMAIL_DOMAINS:
+        if internal_email(normalized, addresses):
             continue
         if normalized not in seen:
             seen.append(normalized)
@@ -96,6 +96,7 @@ class Command(BaseCommand):
         mode = "APPLY" if apply else "DRY-RUN"
         self.stdout.write(f"[{mode}] source_dir={source_dir} workbooks={len(workbooks)} fund_filter={fund_filter or 'ALL'}")
 
+        internal = staff_addresses()
         stats = {
             "rows_seen": 0,
             "rows_matched": 0,
@@ -142,7 +143,7 @@ class Command(BaseCommand):
                     f"[ROW] workbook={workbook_path.name} row={row_number} title={title} fund={row_fund or 'N/A'}"
                 )
                 self.stdout.write(f"      contacts_raw={contacts_raw or 'N/A'}")
-                emails = extract_emails(contacts_raw)
+                emails = extract_emails(contacts_raw, internal)
                 if not emails:
                     if contacts_raw and "@" in contacts_raw:
                         stats["rows_skipped_internal_only"] += 1
