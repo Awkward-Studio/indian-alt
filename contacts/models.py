@@ -16,6 +16,7 @@ class Contact(models.Model):
     name = models.TextField(blank=True, null=True)
     email = models.EmailField(blank=True, null=True)
     designation = models.TextField(blank=True, null=True)
+    education = models.TextField(blank=True, default="")
     contact_type = models.CharField(
         max_length=20,
         choices=ContactType.choices,
@@ -181,3 +182,41 @@ class ContactCardExtraction(models.Model):
 
     class Meta:
         ordering = ['-created_at']
+
+
+class DirectoryProposal(models.Model):
+    class Status(models.TextChoices):
+        UNCHANGED = "UNCHANGED"
+        PENDING = "PENDING"
+        ACCEPTED = "ACCEPTED"
+        REJECTED = "REJECTED"
+        CORRECTED = "CORRECTED"
+        SUPERSEDED = "SUPERSEDED"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    contact = models.ForeignKey(Contact, on_delete=models.CASCADE, related_name="directory_proposals")
+    field = models.CharField(max_length=20, choices=[(v, v) for v in ("designation", "education", "bank")])
+    original = models.TextField(blank=True)
+    proposed = models.TextField(blank=True)
+    saved = models.TextField(blank=True)
+    identity = models.JSONField()
+    resolution = models.JSONField(blank=True, default=dict)
+    agent_meta = models.JSONField(blank=True, default=dict)
+    seen_through = models.DateTimeField(blank=True, null=True)
+    source = models.URLField(max_length=1200)
+    excerpt = models.TextField()
+    observed_at = models.DateTimeField()
+    imported_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL, related_name="+")
+    created_at = models.DateTimeField(auto_now_add=True)
+    status = models.CharField(max_length=12, choices=Status.choices, default=Status.PENDING, db_index=True)
+    reviewer = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL, related_name="+")
+    reviewed_at = models.DateTimeField(null=True)
+    note = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["-created_at", "id"]
+        constraints = [
+            models.UniqueConstraint(fields=["contact", "field", "observed_at"], name="unique_directory_observation"),
+            models.UniqueConstraint(fields=["contact", "field"], condition=models.Q(status="PENDING"),
+                                    name="one_pending_directory_field"),
+        ]

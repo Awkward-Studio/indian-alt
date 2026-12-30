@@ -7,7 +7,8 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.decorators import action
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
-from django.db.models import Q
+from django.db.models import Exists, OuterRef, Q
+from .directory_review import scoped as scoped_reviews
 from contacts.services.external_directory import external_contacts, internal_email
 from contacts.services.directory_deals import with_deal_activity
 from django_filters.rest_framework import DjangoFilterBackend
@@ -175,7 +176,9 @@ class ContactViewSet(ErrorHandlingMixin, viewsets.ModelViewSet):
     def get_queryset(self):
         contacts = super().get_queryset()
         if self.action == 'list':
-            return with_deal_activity(external_contacts().select_related("bank"), self.request.user)
+            visible = with_deal_activity(external_contacts().select_related("bank"), self.request.user)
+            pending = scoped_reviews(self.request.user).filter(contact_id=OuterRef("pk"), status="PENDING")
+            return visible.annotate(needs_resolution=Exists(pending.exclude(resolution={})))
         if self.action == "workplace_verification":
             return external_contacts().select_related("bank")
         return contacts
