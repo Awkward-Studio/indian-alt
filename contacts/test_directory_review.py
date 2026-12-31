@@ -305,3 +305,82 @@ class ReviewTests(TestCase):
         self.assertEqual(self.decide("accept").status_code, 200)
         self.contact.refresh_from_db()
         self.assertEqual(self.contact.designation, "Director")
+
+    def employer_assessment(self):
+        return {
+            "schema_version": 2, "assessment_version": "v2", "completion_origin": "agent",
+            "finish_accepted": True, "verification_status": "review",
+            "identity_assessment": {"status": "confirmed", "reason": "Employer biography"},
+            "field_assessments": {
+                "employer": {"status": "supported", "value": "Firm", "source_ids": [7]},
+                "designation": {"status": "supported_with_disagreement", "value": "Director", "source_ids": [7]},
+            },
+            "disagreement_type": "external", "recency_assessment": "Undated listing",
+            "unresolved_questions": ["Has the promotion taken effect?"],
+            "next_recommended_action": "Check the announcement.",
+            "title_discrepancies": [{"title": "Managing Director", "source": "https://example.org/bio"}],
+        }
+
+    def test_v2_external_disagreement_and_feedback_survive_repeat(self):
+        meta = self.employer_assessment()
+        meta["reviewer_feedback"] = {"decision": "accept"}
+        self.stage(agent_meta=meta)
+        stored = self.client.get(self.url).data["results"][0]["agent_meta"]
+        self.assertNotIn("reviewer_feedback", stored)
+        self.assertEqual(stored["field_assessments"], meta["field_assessments"])
+        self.assertEqual(stored["title_discrepancies"][0]["title"], "Managing Director")
+        response = self.decide("correct", correction="Managing Director", feedback_reason="missing_promotion")
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(self.stage(agent_meta=meta, observed_at=timezone.now().isoformat())["skipped"], 1)
+        self.assertEqual(DirectoryProposal.objects.get().agent_meta["reviewer_feedback"],
+                         {"decision": "correct", "field": "designation", "reason": "missing_promotion"})
+
+    def test_v2_hold_unsupported_or_mismatched_designation(self):
+        for changes in ({"disagreement_type": "internal"}, {"disagreement_type": "timeline"},
+                        {"identity_assessment": {"status": "ambiguous"}}, {"title_discrepancies": []},
+                        {"proposed": "VP"}, {"employer": "Other firm"}):
+            meta = self.employer_assessment()
+            if "employer" in changes:
+                meta["field_assessments"]["employer"]["value"] = changes["employer"]
+            elif "proposed" in changes:
+                meta["field_assessments"]["designation"]["value"] = changes["proposed"]
+            else:
+                meta.update(changes)
+            response = self.client.post(self.url, [dict(self.item, agent_meta=meta)], format="json")
+            self.assertEqual(response.status_code, 400, changes)
+        self.assertFalse(DirectoryProposal.objects.exists())
+
+    def test_external_disagreement_requires_review_even_if_title_unchanged(self):
+        Contact.objects.update(designation="Director")
+        self.assertEqual(self.stage(agent_meta=self.employer_assessment())["created"], 1)
+        self.assertEqual(self.decide("accept").status_code, 200)
+        self.assertEqual(DirectoryProposal.objects.get().saved, "Director")
+
+    def test_new_disagreement_supersedes_pending_decision(self):
+        self.stage()
+        old = DirectoryProposal.objects.get()
+        self.assertEqual(self.stage(agent_meta=self.employer_assessment(),
+                                    observed_at=timezone.now().isoformat())["created"], 1)
+        old.refresh_from_db()
+        self.assertEqual(old.status, "SUPERSEDED")
+        self.assertEqual(self.decide("accept").status_code, 200)
+
+    def test_reject_unchanged_evidence_does_not_reopen_review(self):
+        self.stage()
+        self.assertEqual(self.decide("reject", feedback_reason="incorrect_identity").status_code, 200)
+        self.assertEqual(self.stage(observed_at=timezone.now().isoformat())["skipped"], 1)
+        self.assertEqual(self.client.get(self.url).data["pending"], 0)
+
+    def test_bulk_skips_warned_and_fallback_proposals(self):
+        self.stage()
+        item = DirectoryProposal.objects.get()
+        for flag in ({"disagreement_type":"external"}, {"finish_accepted":False},
+                     {"verification_status":"corroborated"}):
+            item.agent_meta = {"review_bucket":"confirmed", **flag}
+            item.save()
+            result = self.client.post(reverse("directory-review-bulk-accept"),
+                                      {"ids":[str(item.pk)]}, format="json")
+            self.assertEqual(result.data["accepted"], 0)
+            self.assertEqual(result.data["skipped"], 1)
+        self.contact.refresh_from_db()
+        self.assertEqual(self.contact.designation, "VP")

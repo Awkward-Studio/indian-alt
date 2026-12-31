@@ -195,7 +195,10 @@ class DirectoryProposal(models.Model):
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     contact = models.ForeignKey(Contact, on_delete=models.CASCADE, related_name="directory_proposals")
-    field = models.CharField(max_length=20, choices=[(v, v) for v in ("designation", "education", "bank")])
+    field = models.CharField(
+        max_length=20,
+        choices=[(v, v) for v in ("designation", "education", "bank", "email", "linkedin_url", "location")],
+    )
     original = models.TextField(blank=True)
     proposed = models.TextField(blank=True)
     saved = models.TextField(blank=True)

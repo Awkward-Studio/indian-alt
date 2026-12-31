@@ -16,8 +16,13 @@ def main():
         raise ValueError("invalid PDF")
     with pymupdf.open(stream=buf, filetype="pdf") as doc:
         if doc.needs_pass:
-            print(json.dumps(dict(status="encrypted", pages=[])))
+            print(json.dumps(dict(status="encrypted", pages=[], metadata={}, xmp_xml="")))
             return
+        meta = doc.metadata or {}
+        try:
+            xmp_xml = (doc.get_xml_metadata() or "")[:32768]
+        except Exception:
+            xmp_xml = ""
         pages = []
         left = 2_000_000
         for page in doc:
@@ -30,7 +35,20 @@ def main():
         status = "ok" if any(s.strip() for s in pages) else "no_text"
         if len(pages) < len(doc) or left == 0:
             status = "partial"
-        print(json.dumps(dict(status=status, pages=pages, total=len(doc))))
+        print(json.dumps(dict(
+            status=status,
+            pages=pages,
+            total=len(doc),
+            metadata={
+                "creationDate": meta.get("creationDate") or "",
+                "modDate": meta.get("modDate") or "",
+                "title": meta.get("title") or "",
+                "author": meta.get("author") or "",
+                "subject": meta.get("subject") or "",
+                "producer": meta.get("producer") or "",
+            },
+            xmp_xml=xmp_xml,
+        )))
 
 
 if __name__ == "__main__":

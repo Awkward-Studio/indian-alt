@@ -2,6 +2,8 @@
 from datetime import date, datetime
 from urllib.parse import urlsplit
 
+from django.core.validators import validate_email as django_validate_email
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
@@ -23,6 +25,24 @@ def safe_source(value):
     if url.scheme != "https" or url.username is not None or url.port is not None:
         raise ValidationError("Use a public HTTPS source.")
     return value
+
+
+def safe_email(value):
+    addr = str(value or "").strip()
+    try:
+        django_validate_email(addr)
+    except DjangoValidationError:
+        raise ValidationError("Enter a valid work email address.")
+    return addr.lower()
+
+
+def safe_linkedin_url(value):
+    raw = safe_source(str(value or "").strip())
+    parts = urlsplit(raw)
+    host = (parts.hostname or "").lower().removeprefix("www.")
+    if not (host == "linkedin.com" or host.endswith(".linkedin.com")) or not parts.path.lower().startswith("/in/"):
+        raise ValidationError("Use a public https://www.linkedin.com/in/... profile URL.")
+    return raw
 
 
 class EmploymentEvidence(serializers.Serializer):
@@ -70,7 +90,7 @@ class TitleDiscrepancy(serializers.Serializer):
     publishers = serializers.ListField(
         child=serializers.CharField(max_length=120), required=False, default=list, max_length=10
     )
-    source = serializers.URLField(max_length=1200, allow_blank=True, required=False, default="")
+    source = serializers.URLField(max_length=1200, allow_blank=True, required=False, default="", validators=[safe_source])
 
 
 class PastWorkItem(serializers.Serializer):
@@ -87,8 +107,39 @@ class EducationLeadItem(serializers.Serializer):
     source = serializers.URLField(max_length=1200, allow_blank=True, required=False, default="")
 
 
+class IdentityAssessment(serializers.Serializer):
+    status = serializers.CharField(max_length=64)
+    reason = serializers.CharField(max_length=1600, required=False, allow_blank=True)
+
+
+class FieldAssessment(IdentityAssessment):
+    value = serializers.CharField(max_length=1600, required=False, allow_blank=True)
+    source_ids = serializers.ListField(child=serializers.IntegerField(min_value=1), required=False, max_length=200)
+
+
+class FieldAssessments(serializers.Serializer):
+    employer = FieldAssessment(required=False)
+    designation = FieldAssessment(required=False)
+    education = FieldAssessment(required=False)
+    previous_employment = FieldAssessment(required=False)
+
+
 class AgentMeta(serializers.Serializer):
+    schema_version = serializers.IntegerField(min_value=1, max_value=2, required=False)
+    assessment_version = serializers.CharField(max_length=120, required=False)
+    completion_origin = serializers.CharField(max_length=64, required=False)
+    finish_accepted = serializers.BooleanField(required=False)
+    identity_assessment = IdentityAssessment(required=False)
+    field_assessments = FieldAssessments(required=False)
+    disagreement_type = serializers.CharField(max_length=80, required=False, allow_blank=True)
+    recency_assessment = serializers.CharField(max_length=900, required=False, allow_blank=True)
+    unresolved_questions = serializers.ListField(child=serializers.CharField(max_length=900), required=False, max_length=20)
+    next_recommended_action = serializers.CharField(max_length=900, required=False, allow_blank=True)
     verification_status = serializers.CharField(max_length=32, allow_blank=True, required=False, default="")
+    review_bucket = serializers.CharField(max_length=32, allow_blank=True, required=False, default="")
+    corroboration_label = serializers.CharField(max_length=120, allow_blank=True, required=False, default="")
+    proposed_employer = serializers.CharField(max_length=200, allow_blank=True, required=False, default="")
+    proposed_title = serializers.CharField(max_length=200, allow_blank=True, required=False, default="")
     basis = serializers.CharField(max_length=900, allow_blank=True, required=False, default="")
     model = serializers.CharField(max_length=120, allow_blank=True, required=False, default="")
     tool_calls = serializers.IntegerField(min_value=0, required=False, default=0)
@@ -99,13 +150,37 @@ class AgentMeta(serializers.Serializer):
     education_leads = EducationLeadItem(many=True, required=False, default=list, max_length=8)
 
 
+def validate_designation(meta, proposed, firm):
+    if meta.get("schema_version", 1) < 2 and not any(
+            key in meta for key in ("field_assessments", "identity_assessment", "disagreement_type")):
+        return  # legacy import
+    fields = meta.get("field_assessments", {})
+    employer = fields.get("employer", {})
+    role = fields.get("designation", {})
+    if (meta.get("identity_assessment", {}).get("status") not in ("confirmed", "probable")
+            or meta.get("disagreement_type") in ("internal", "identity", "timeline")
+            or meta.get("verification_status") not in ("review", "corroborated")):
+        raise ValidationError("Resolve identity and conflicting evidence before proposing a designation.")
+    if (not firm or words(employer.get("value", "")) != words(firm)
+            or employer.get("status") not in ("supported", "lead", "corroborated")):
+        raise ValidationError("Resolve the employer change before proposing a designation.")
+    if (role.get("value") != proposed or not role.get("source_ids")
+            or role.get("status") not in ("supported", "supported_with_disagreement", "corroborated")):
+        raise ValidationError("The designation must match the supported assessment.")
+    if role["status"] == "supported_with_disagreement" or meta.get("disagreement_type") == "external" or meta.get("title_discrepancies"):
+        if meta["verification_status"] != "review" or employer["status"] != "supported":
+            raise ValidationError("Only an employer listing can take precedence over competing titles.")
+        if not any(words(d["title"]) != words(proposed) for d in meta.get("title_discrepancies", [])):
+            raise ValidationError("Include the competing designation for review.")
+
+
 class Observation(serializers.Serializer):
     resolution = Resolution(required=False)
     agent_meta = AgentMeta(required=False)
     contact_id = serializers.UUIDField()
     name = serializers.CharField(max_length=250)
     firm = serializers.CharField(max_length=250, allow_blank=True)
-    field = serializers.ChoiceField(choices=("designation", "education", "bank"))
+    field = serializers.ChoiceField(choices=("designation", "education", "bank", "email", "linkedin_url", "location"))
     proposed = serializers.CharField(allow_blank=True, max_length=800)
     source = serializers.URLField(max_length=1200)
     excerpt = serializers.CharField(max_length=1600)
@@ -127,18 +202,54 @@ class Observation(serializers.Serializer):
                 raise ValidationError("Employer leads require manual selection.")
         elif not data["proposed"] or data["proposed"] not in data["excerpt"]:
             raise ValidationError("Proposed text must occur in the cited passage.")
+        if data["field"] == "designation":
+            validate_designation(data.get("agent_meta", {}), data["proposed"], data["firm"])
         if data["field"] == "education":
             reason = education_hold(data["proposed"], data["excerpt"])
             if reason:
                 raise ValidationError(REASONS[reason])
+        if data["field"] == "email":
+            data["proposed"] = safe_email(data["proposed"])
+        if data["field"] == "linkedin_url":
+            data["proposed"] = safe_linkedin_url(data["proposed"])
         return data
 
 
+FEEDBACK_REASONS = (
+    "outdated_title", "incorrect_identity", "incorrect_employer_change", "duplicate_evidence",
+    "missing_promotion", "unsupported_education", "insufficient_evidence", "other",
+)
+
+
 class Decision(serializers.Serializer):
-    decision = serializers.ChoiceField(choices=("accept", "reject", "correct"))
-    correction = serializers.CharField(max_length=800, required=False)
+    decision = serializers.ChoiceField(choices=("accept", "reject", "correct", "approve_move"))
+    correction = serializers.CharField(max_length=800, required=False, allow_blank=True)
+    designation = serializers.CharField(max_length=800, required=False, allow_blank=True)
     bank_id = serializers.UUIDField(required=False)
+    create_bank_name = serializers.CharField(max_length=250, required=False, allow_blank=True)
     note = serializers.CharField(max_length=800, required=False, allow_blank=True)
+    feedback_reason = serializers.ChoiceField(choices=FEEDBACK_REASONS, required=False)
+
+
+class BulkAccept(serializers.Serializer):
+    ids = serializers.ListField(child=serializers.UUIDField(), allow_empty=False, max_length=200)
+    note = serializers.CharField(max_length=800, required=False, allow_blank=True)
+
+
+def proposal_bucket(item):
+    meta = item.agent_meta or {}
+    explicit = meta.get("review_bucket")
+    if explicit in ("confirmed", "needs_check", "conflict"):
+        return explicit
+    vstatus = meta.get("verification_status", "")
+    dispute = meta.get("disagreement_type", "")
+    if vstatus == "conflict" or dispute in ("internal", "identity", "timeline"):
+        return "conflict"
+    if dispute == "employer_move" or (not item.resolution and vstatus in ("review", "corroborated", "")):
+        return "confirmed"
+    if item.resolution:
+        return "conflict" if vstatus in ("conflict", "") else "needs_check"
+    return "needs_check"
 
 
 def identity(contact):
@@ -185,6 +296,15 @@ def evidence_key(resolution):
             for e in resolution.get("events", [])}
 
 
+def supporting_key(meta):
+    # Model wording and capture dates can change without a change in the evidence.
+    return (
+        frozenset((s["url"], s.get("excerpt", "")) for s in meta.get("corroborating_sources", [])),
+        frozenset((s["title"], s.get("employer"), s.get("source"), tuple(sorted(s.get("publishers", []))))
+                  for s in meta.get("title_discrepancies", [])),
+    )
+
+
 @transaction.atomic
 def stage(observations, user):
     counts = dict(created=0, skipped=0, unmatched=0)
@@ -213,20 +333,31 @@ def stage(observations, user):
                 and evidence_key(resolution) == evidence_key(latest.resolution)):
             update_fields = ["seen_through"]
             latest.seen_through = data["observed_at"]
-            if agent_meta and not latest.agent_meta:
+            if (agent_meta and latest.status == Proposal.Status.PENDING and
+                    agent_meta.get("schema_version", 1) >= latest.agent_meta.get("schema_version", 1)):
                 latest.agent_meta = agent_meta
                 update_fields.append("agent_meta")
             latest.save(update_fields=update_fields)
             counts["skipped"] += 1
             continue
-        unchanged = not resolution and field != "bank" and original.strip() == data["proposed"]
+        if (not resolution and latest and not latest.resolution and latest.identity == identity(c)
+                and latest.status in (Proposal.Status.CORRECTED, Proposal.Status.REJECTED, Proposal.Status.ACCEPTED)
+                and latest.saved == original and latest.source == data["source"]
+                and latest.excerpt == data["excerpt"] and latest.proposed == data["proposed"]
+                and supporting_key(latest.agent_meta) == supporting_key(agent_meta)):
+            latest.seen_through = data["observed_at"]
+            latest.save(update_fields=["seen_through"])
+            counts["skipped"] += 1
+            continue
+        disputed = field == "designation" and agent_meta.get("title_discrepancies")
+        unchanged = not resolution and field != "bank" and original.strip() == data["proposed"] and not disputed
         status = Proposal.Status.UNCHANGED if unchanged else Proposal.Status.PENDING
         repeat = previous.filter(status=status, resolution=resolution, proposed=data["proposed"], source=data["source"],
                                  original=original, identity=identity(c), excerpt=data["excerpt"])
-        if repeat.exists():
+        if repeat.exists() and (not latest or supporting_key(latest.agent_meta) == supporting_key(agent_meta)):
             updates = {"observed_at": data["observed_at"], "imported_by": user}
-            if agent_meta:
-                repeat.filter(agent_meta={}).update(agent_meta=agent_meta)
+            if agent_meta and (not latest or agent_meta.get("schema_version", 1) >= latest.agent_meta.get("schema_version", 1)):
+                updates["agent_meta"] = agent_meta
             repeat.update(**updates)
             if unchanged:
                 pending.update(status=Proposal.Status.SUPERSEDED)
@@ -252,10 +383,16 @@ class DirectoryReviewViewSet(viewsets.ViewSet):
             contact_id = serializers.UUIDField().run_validation(request.query_params["contact_id"])
             qs = qs.filter(contact_id=contact_id)
         pending = qs.filter(status=Proposal.Status.PENDING)
+        bucket_counts = {"confirmed": 0, "needs_check": 0, "conflict": 0}
+        pending_items = list(pending.select_related("contact__bank", "reviewer"))
+        for row in pending_items:
+            bucket_counts[proposal_bucket(row)] += 1
         history = request.query_params.get("history") == "1"
         selected = qs.exclude(status=Proposal.Status.PENDING).order_by("-reviewed_at", "-created_at") if history else pending
         if request.query_params.get("resolution") == "1":
             selected = selected.exclude(resolution={})
+        bucket = request.query_params.get("bucket", "").strip()
+        disagreement = request.query_params.get("disagreement_type", "").strip()
         term = request.query_params.get("q", "").strip()
         if term:
             selected = selected.filter(Q(contact__name__icontains=term) | Q(contact__bank__name__icontains=term))
@@ -263,8 +400,25 @@ class DirectoryReviewViewSet(viewsets.ViewSet):
             start = max(0, int(request.query_params.get("offset", 0)))
         except ValueError:
             raise ValidationError("Invalid offset")
-        return Response(dict(can_import=admin(request.user), pending=pending.count(), resolutions=pending.exclude(resolution={}).count(), count=selected.count(),
-                             results=[serialize(x) for x in selected.select_related("contact__bank","reviewer")[start:start+40]]))
+        if bucket in ("confirmed", "needs_check", "conflict") or disagreement:
+            rows = list(selected.select_related("contact__bank", "reviewer"))
+            if bucket in ("confirmed", "needs_check", "conflict"):
+                rows = [r for r in rows if proposal_bucket(r) == bucket]
+            if disagreement:
+                rows = [r for r in rows if (r.agent_meta or {}).get("disagreement_type", "") == disagreement]
+            total = len(rows)
+            page_rows = rows[start:start+40]
+        else:
+            total = selected.count()
+            page_rows = list(selected.select_related("contact__bank", "reviewer")[start:start+40])
+        return Response(dict(
+            can_import=admin(request.user),
+            pending=pending.count(),
+            resolutions=pending.exclude(resolution={}).count(),
+            buckets=bucket_counts,
+            count=total,
+            results=[{**serialize(x), "review_bucket": proposal_bucket(x)} for x in page_rows],
+        ))
 
     def create(self, request):
         if not admin(request.user):
@@ -295,28 +449,114 @@ class DirectoryReviewViewSet(viewsets.ViewSet):
         if decision != "reject":
             if item.identity != identity(contact) or item.original != current(contact, field):
                 return Response({"detail":"Contact changed. Reject this proposal and refresh the research."},status=409)
+            if field == "designation" and decision == "accept":
+                validate_designation(item.agent_meta, item.proposed, current(contact, "bank"))
             if field == "bank":
-                if decision != "correct" or not data.get("bank_id"):
+                if decision not in ("correct", "approve_move"):
                     raise ValidationError("Select the confirmed employer.")
-                bank = Bank.objects.filter(pk=data["bank_id"]).first()
+                bank = None
+                if data.get("bank_id"):
+                    bank = Bank.objects.filter(pk=data["bank_id"]).first()
+                elif (data.get("create_bank_name") or "").strip():
+                    bank_name = data["create_bank_name"].strip()
+                    bank = Bank.objects.filter(name__iexact=bank_name).first() or Bank.objects.create(name=bank_name)
                 if not bank or bank.pk == contact.bank_id:
-                    raise ValidationError("Choose a different existing employer.")
+                    raise ValidationError("Choose a different existing or new employer.")
                 contact.bank = bank
+                update_fields = ["bank"]
+                new_title = (data.get("designation") or "").strip()
+                if new_title:
+                    contact.designation = new_title
+                    update_fields.append("designation")
+                contact.save(update_fields=update_fields)
             else:
-                value = item.proposed if decision == "accept" else data.get("correction")
-                if not value or value == item.original or (decision == "correct" and value == item.proposed):
+                if decision == "approve_move":
+                    raise ValidationError("Move approval only applies to employer proposals.")
+                value = item.proposed if decision == "accept" else (data.get("correction") or "").strip()
+                confirm = decision == "accept" and field == "designation" and item.agent_meta.get("title_discrepancies")
+                if not value or (value == item.original and not confirm) or (decision == "correct" and value == item.proposed):
                     raise ValidationError("Provide a different replacement value.")
                 if field == "education":
                     reason = education_hold(value, item.excerpt if decision == "accept" else None)
                     if reason:
                         raise ValidationError(REASONS[reason])
+                elif field == "email":
+                    value = safe_email(value)
+                elif field == "linkedin_url":
+                    value = safe_linkedin_url(value)
                 setattr(contact, field, value)
-            # Preserve historical deal institutions when the person moves.
-            contact.save(update_fields=[field])
-        item.status = {"accept":"ACCEPTED", "reject":"REJECTED", "correct":"CORRECTED"}[decision]
-        item.saved = current(contact, field)
+                # Preserve historical deal institutions when the person moves.
+                if current(contact, field) != item.original:
+                    contact.save(update_fields=[field])
+        item.status = {"accept":"ACCEPTED", "reject":"REJECTED", "correct":"CORRECTED", "approve_move":"CORRECTED"}[decision]
+        if field == "bank" and decision in ("correct", "approve_move") and (data.get("designation") or "").strip():
+            item.saved = f"{current(contact, 'bank')} · {contact.designation}"
+        else:
+            item.saved = current(contact, field)
         item.reviewer = request.user
         item.note = data.get("note","")
+        # This key is deliberately absent from AgentMeta, so imports cannot forge feedback.
+        item.agent_meta = {**item.agent_meta, "reviewer_feedback": {
+            "decision": decision,
+            "field": field,
+            "reason": data.get("feedback_reason", ""),
+        }}
         item.reviewed_at = timezone.now()
         item.save()
-        return Response(serialize(item))
+        return Response({**serialize(item), "review_bucket": proposal_bucket(item)})
+
+    @action(detail=False, methods=["post"], url_path="bulk-accept")
+    @transaction.atomic
+    def bulk_accept(self, request):
+        serializer = BulkAccept(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        note = serializer.validated_data.get("note", "")
+        accepted = 0
+        skipped = 0
+        errors = []
+        for pk in serializer.validated_data["ids"]:
+            item = scoped(request.user).select_for_update(of=("self",)).filter(pk=pk).first()
+            if not item or item.status != Proposal.Status.PENDING or item.resolution or item.field in ("bank", "email", "linkedin_url"):
+                skipped += 1
+                continue
+            contact = Contact.objects.select_for_update().get(pk=item.contact_id)
+            if item.identity != identity(contact) or item.original != current(contact, item.field):
+                skipped += 1
+                errors.append({"id": str(pk), "reason": "Contact changed."})
+                continue
+            meta = item.agent_meta or {}
+            if (proposal_bucket(item) != "confirmed" or meta.get("disagreement_type")
+                    or meta.get("title_discrepancies") or meta.get("finish_accepted") is False
+                    or meta.get("completion_origin") == "verifier_fallback"
+                    or meta.get("verification_status") == "corroborated"):
+
+                skipped += 1
+                errors.append({"id": str(pk), "reason": "Only confirmed proposals support bulk accept."})
+                continue
+            try:
+                if item.field == "designation":
+                    validate_designation(item.agent_meta, item.proposed, current(contact, "bank"))
+                elif item.field == "education":
+                    reason = education_hold(item.proposed, item.excerpt)
+                    if reason:
+                        raise ValidationError(REASONS[reason])
+            except ValidationError as exc:
+                skipped += 1
+                errors.append({"id": str(pk), "reason": str(exc)})
+                continue
+            if item.proposed and item.proposed != item.original:
+                setattr(contact, item.field, item.proposed)
+                contact.save(update_fields=[item.field])
+            item.status = Proposal.Status.ACCEPTED
+            item.saved = current(contact, item.field)
+            item.reviewer = request.user
+            item.note = note
+            item.agent_meta = {**item.agent_meta, "reviewer_feedback": {
+                "decision": "accept",
+                "field": item.field,
+                "reason": "",
+            }}
+            item.reviewed_at = timezone.now()
+            item.save()
+            accepted += 1
+        return Response({"accepted": accepted, "skipped": skipped, "errors": errors})
