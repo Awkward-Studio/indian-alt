@@ -223,3 +223,21 @@ class DirectoryProposal(models.Model):
             models.UniqueConstraint(fields=["contact", "field"], condition=models.Q(status="PENDING"),
                                     name="one_pending_directory_field"),
         ]
+
+
+class DirectoryResearchResult(models.Model):
+    """Read-only pilot evidence, independent of the field decision queue."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    contact = models.ForeignKey(Contact, on_delete=models.CASCADE)
+    run_id = models.CharField(max_length=100)
+    model = models.CharField(max_length=120)
+    observed_at = models.DateTimeField()
+    identity = models.JSONField()
+    findings = models.JSONField()
+
+    class Meta:
+        ordering = ["-observed_at", "contact__name", "id"]
+        constraints = [
+            models.UniqueConstraint(fields=["run_id", "contact"], name="unique_directory_research_result"),
+        ]

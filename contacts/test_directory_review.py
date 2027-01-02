@@ -44,6 +44,19 @@ class ReviewTests(TestCase):
         self.assertEqual(item.status, "SUPERSEDED")
         self.assertEqual(self.decide("accept").status_code, 200)
 
+    def test_separate_preview_queue(self):
+        self.stage(agent_meta={"preview_only": True, "review_bucket": "conflict", "model": "Gemma E2B"})
+        self.stage(field="location", proposed="Mumbai", excerpt="Jane Doe, Mumbai",
+                   agent_meta={"review_bucket": "needs_check"})
+        params = {"split_previews": "1", "bucket": "preview"}
+        preview = self.client.get(self.url, {**params, "q": "e2b"}).data
+        self.assertEqual(preview["buckets"], {"confirmed": 0, "conflict": 0, "needs_check": 1, "preview": 1})
+        self.assertEqual(preview["count"], 1)
+        self.assertEqual(preview["results"][0]["review_bucket"], "conflict")
+        self.assertEqual(self.client.get(self.url, {**params, "bucket": "conflict"}).data["count"], 0)
+        self.assertEqual(self.client.get(self.url, {**params, "q": "Qwen"}).data["count"], 0)
+        self.assertEqual(self.client.get(self.url, {"bucket": "conflict"}).data["count"], 1)
+
     def test_accept(self):
         self.assertEqual(self.stage()["created"], 1)
         self.assertEqual(self.stage()["skipped"], 1)
@@ -399,3 +412,52 @@ class ReviewTests(TestCase):
             self.assertEqual(result.data["skipped"], 1)
         self.contact.refresh_from_db()
         self.assertEqual(self.contact.designation, "VP")
+
+
+class ResearchTests(TestCase):
+    def test_import_and_scope(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from django.core.management import call_command, CommandError
+        from .models import DirectoryResearchResult
+
+        contact = Contact.objects.create(name="Jane Doe", designation="VP", bank=Bank.objects.create(name="Firm"))
+        ref = dict(id=str(contact.pk), name=contact.name, firm="Firm")
+        row = dict(contact=ref, submitted={"current_title": "Director", "status": "review"},
+                   provenance={"tagged_evidence": [
+                       dict(url="https://example.org/team", quote_verified=True, quote="Jane Doe, Director"),
+                       dict(url="https://example.org/other", quote_verified=False, quote="Invented"),
+                       dict(url="javascript:alert(1)", quote_verified=True, quote="Unsafe"),
+                   ]})
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "results.json"
+            path.write_text(json.dumps([row]))
+            args = ["import_banker_research", str(path), "--run-id", "pilot", "--model", "Gemma E2B"]
+            call_command(*args)
+            self.assertFalse(DirectoryResearchResult.objects.exists())
+            call_command(*args, "--commit")
+            with self.assertRaises(CommandError):
+                call_command(*args, "--commit")
+        contact.refresh_from_db()
+        self.assertEqual(contact.designation, "VP")
+        self.assertFalse(DirectoryProposal.objects.exists())
+        url = reverse("directory-review-research")
+        client = APIClient()
+        self.assertEqual(client.get(url).status_code, 401)
+        client.force_authenticate(User.objects.create_user("other-reviewer"))
+        self.assertEqual(client.get(url).data["count"], 0)
+        client.force_authenticate(User.objects.create_user("research-admin", is_staff=True))
+        result = client.get(url, {"q": "e2b", "contact_id": contact.pk}).data["results"][0]
+        self.assertEqual(result["findings"]["title"], "Director")
+        self.assertEqual(len(result["findings"]["sources"]), 1)
+        self.assertNotIn("title", " ".join(result["findings"]["flags"]))
+        self.assertFalse(result["stale"])
+        self.assertEqual(client.post(url, {}).status_code, 405)
+        self.assertEqual(client.get(url, {"offset": -1}).status_code, 400)
+
+    def test_incomplete_research(self):
+        from .management.commands.import_banker_research import summarize
+        findings = summarize({"submitted": None})
+        self.assertEqual(findings["status"], "incomplete")
+        self.assertIn("No final submission", findings["flags"])

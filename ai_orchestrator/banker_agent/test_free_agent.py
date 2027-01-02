@@ -383,6 +383,7 @@ class FreeAgentProvenanceTests(unittest.TestCase):
                 {"id": "c1", "name": "Premal Thar", "firm": "Kotak Mahindra Bank"},
                 _DummyLedger(),
                 live=False,
+                clean_pass=False,
                 log_fn=lambda *_: None,
             )
         self.assertEqual(res["tool_calls"], 2)
@@ -503,6 +504,7 @@ class FreeAgentProvenanceTests(unittest.TestCase):
                 {"id": "t1", "name": "Test Banker", "firm": "Firm 0"},
                 _DummyLedger(),
                 live=False,
+                clean_pass=False,
                 log_fn=lambda *_: None,
             )
         import json

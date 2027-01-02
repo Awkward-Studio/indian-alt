@@ -14,7 +14,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 from banks.models import Bank
-from .models import Contact, DirectoryProposal as Proposal
+from .models import Contact, DirectoryProposal as Proposal, DirectoryResearchResult
 from .services.education_evidence import education_hold, REASONS
 from contacts.services.external_directory import external_contacts
 from .services.profile_discovery import words
@@ -273,12 +273,16 @@ def admin(user):
     return user.is_staff or user.is_superuser or getattr(profile, "is_admin", False)
 
 
-def scoped(user):
-    qs = Proposal.objects.exclude(status=Proposal.Status.UNCHANGED).filter(contact__in=external_contacts())
+def scoped_contacts(user):
+    qs = external_contacts()
     if admin(user):
         return qs
     profile = getattr(user, "profile", None)
-    return qs.filter(contact__responsibility__contains=[str(profile.pk)]) if profile else qs.none()
+    return qs.filter(responsibility__contains=[str(profile.pk)]) if profile else qs.none()
+
+
+def scoped(user):
+    return Proposal.objects.exclude(status=Proposal.Status.UNCHANGED).filter(contact__in=scoped_contacts(user))
 
 
 def serialize(item):
@@ -384,6 +388,25 @@ def stage(observations, user):
 class DirectoryReviewViewSet(viewsets.ViewSet):
     permission_classes = [IsAuthenticated]
 
+    @action(detail=False, methods=["get"])
+    def research(self, request):
+        qs = DirectoryResearchResult.objects.filter(contact__in=scoped_contacts(request.user))
+        params = request.query_params
+        if params.get("contact_id"):
+            qs = qs.filter(contact_id=serializers.UUIDField().run_validation(params["contact_id"]))
+        term = params.get("q", "").strip()
+        if term:
+            qs = qs.filter(Q(contact__name__icontains=term) | Q(contact__bank__name__icontains=term)
+                           | Q(model__icontains=term) | Q(run_id__icontains=term))
+        start = serializers.IntegerField(min_value=0).run_validation(params.get("offset", 0))
+        rows = qs.select_related("contact__bank")[start:start + 40]
+        return Response({"count": qs.count(), "results": [
+            dict(id=row.pk, run_id=row.run_id, model=row.model, observed_at=row.observed_at,
+                 contact_id=row.contact_id, name=row.contact.name, firm=current(row.contact, "bank"),
+                 designation=current(row.contact, "designation"), stale=row.identity != identity(row.contact),
+                 findings=row.findings) for row in rows
+        ]})
+
     def list(self, request):
         qs = scoped(request.user)
         if request.query_params.get("contact_id"):
@@ -391,9 +414,20 @@ class DirectoryReviewViewSet(viewsets.ViewSet):
             qs = qs.filter(contact_id=contact_id)
         pending = qs.filter(status=Proposal.Status.PENDING)
         bucket_counts = {"confirmed": 0, "needs_check": 0, "conflict": 0}
+        # Older clients show previews alongside actionable rows. The split
+        # queue keeps evidence quality independent from permission to decide.
+        split = request.query_params.get("split_previews") == "1"
+        if split:
+            bucket_counts["preview"] = 0
+
+        def queue_bucket(row):
+            if split and (row.agent_meta or {}).get("preview_only"):
+                return "preview"
+            return proposal_bucket(row)
+
         pending_items = list(pending.select_related("contact__bank", "reviewer"))
         for row in pending_items:
-            bucket_counts[proposal_bucket(row)] += 1
+            bucket_counts[queue_bucket(row)] += 1
         history = request.query_params.get("history") == "1"
         selected = qs.exclude(status=Proposal.Status.PENDING).order_by("-reviewed_at", "-created_at") if history else pending
         if request.query_params.get("resolution") == "1":
@@ -402,15 +436,18 @@ class DirectoryReviewViewSet(viewsets.ViewSet):
         disagreement = request.query_params.get("disagreement_type", "").strip()
         term = request.query_params.get("q", "").strip()
         if term:
-            selected = selected.filter(Q(contact__name__icontains=term) | Q(contact__bank__name__icontains=term))
+            match = Q(contact__name__icontains=term) | Q(contact__bank__name__icontains=term)
+            if split and bucket == "preview":
+                match |= Q(agent_meta__model__icontains=term)
+            selected = selected.filter(match)
         try:
             start = max(0, int(request.query_params.get("offset", 0)))
         except ValueError:
             raise ValidationError("Invalid offset")
-        if bucket in ("confirmed", "needs_check", "conflict") or disagreement:
+        if bucket in bucket_counts or disagreement:
             rows = list(selected.select_related("contact__bank", "reviewer"))
-            if bucket in ("confirmed", "needs_check", "conflict"):
-                rows = [r for r in rows if proposal_bucket(r) == bucket]
+            if bucket in bucket_counts:
+                rows = [r for r in rows if queue_bucket(r) == bucket]
             if disagreement:
                 rows = [r for r in rows if (r.agent_meta or {}).get("disagreement_type", "") == disagreement]
             total = len(rows)
