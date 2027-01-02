@@ -184,6 +184,48 @@ class ReviewTests(TestCase):
         self.assertIn("LinkedIn", result["stale_reason"])
         self.assertEqual(self.decide("accept").status_code, 409)
 
+    def test_reviewed_employer_preserves_duplicate_title_and_independent_fields(self):
+        from .models import DirectoryResearchResult
+        from .directory_review import identity
+        self.stage()
+        self.stage(field="location", proposed="Mumbai", excerpt="Mumbai")
+        bank = Bank.objects.create(name="Firm Capital")
+        run = DirectoryResearchResult.objects.create(
+            contact=self.contact, identity=identity(self.contact), run_id="rename", model="Gemma",
+            observed_at=timezone.now(), findings={"title":"Director", "employer":bank.name, "education":["MBA"]})
+        response = self.client.post(reverse("directory-review-decide", args=[run.pk]), {
+            "research_field":"bank", "expected_firm":"Firm", "expected_value":"Firm",
+            "decision":"correct", "manual_review":True, "bank_id":str(bank.pk)}, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        decision = DirectoryProposal.objects.get(field="bank")
+        self.assertEqual(decision.agent_meta["reviewer_feedback"].pop("saved_bank_id"), str(bank.pk))
+        params = {"contact_id": self.contact.pk, "pane": "1"}
+        for legacy in (False, True):
+            if legacy:
+                decision.save()
+            page = self.client.get(self.url, params).data
+            fields = {r["field"]: r for r in page["results"] + page["suggestions"]}
+            self.assertFalse(fields["designation"]["stale"])
+            self.assertFalse(fields["education"]["stale"])
+            self.assertTrue(fields["location"]["stale"])
+            self.assertFalse(self.client.get(reverse("directory-review-research")).data["results"][0]["stale"])
+        run.findings["title"] = "Associate"
+        run.save()
+        self.assertEqual(self.client.post(reverse("directory-review-decide", args=[fields["designation"]["id"]]),
+                                          {"decision":"accept"}).status_code, 409)
+        run.findings["title"] = "Director"
+        run.save()
+        self.assertEqual(self.client.post(reverse("directory-review-decide", args=[fields["designation"]["id"]]),
+                                          {"decision":"accept"}).status_code, 200)
+        self.contact.refresh_from_db()
+        self.assertEqual(self.contact.bank, bank)
+        self.assertEqual(self.contact.designation, "Director")
+
+    def test_unreviewed_employer_change_blocks_matching_title(self):
+        self.stage(agent_meta={"proposed_employer":"Other firm"})
+        Contact.objects.filter(pk=self.contact.pk).update(bank=Bank.objects.create(name="Other firm"))
+        self.assertEqual(self.decide("accept").status_code, 409)
+
     def test_changed(self):
         self.stage()
         Contact.objects.update(designation="New")

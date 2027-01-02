@@ -289,14 +289,52 @@ def scoped(user):
     return Proposal.objects.exclude(status=Proposal.Status.UNCHANGED).filter(contact__in=scoped_contacts(user))
 
 
-def identity_conflict(snapshot, contact, observed_at):
+def reviewed_employer_change(snapshot, contact, observed_at, item, research):
+    decision = Proposal.objects.filter(
+        contact_id=contact.pk, field="bank", status=Proposal.Status.CORRECTED,
+        reviewed_at__gte=observed_at, reviewer__isnull=False,
+    ).order_by("-reviewed_at").first()
+    if not decision or decision.identity.get("bank") != snapshot.get("bank"):
+        return False
+    firm = current(contact, "bank")
+    saved_id = decision.agent_meta.get("reviewer_feedback", {}).get("saved_bank_id")
+    if saved_id:
+        if saved_id != str(contact.bank_id):
+            return False
+    elif not firm or decision.saved != firm or Bank.objects.filter(name__iexact=firm).count() != 1:
+        # Older decisions only recorded a display name. Never infer an ambiguous ID.
+        return False
+
+    if research is not None:
+        return words(research.findings.get("employer") or "") == words(firm)
+    if item is None or item.field == "bank":
+        return False
+    if item.field in ("education", "linkedin_url"):
+        return True
+    employer = item.agent_meta.get("proposed_employer")
+    if employer:
+        return words(employer) == words(firm)
+    # The pane deduplicates identical titles across field proposals and runs.
+    # Use the run that actually supplied the reviewed employer, not another run.
+    run_id = decision.agent_meta.get("research_id")
+    if item.field != "designation" or not item.proposed or not run_id:
+        return False
+    run = DirectoryResearchResult.objects.filter(pk=run_id, contact_id=contact.pk).first()
+    return bool(run and words(run.findings.get("employer") or "") == words(firm)
+                and run.findings.get("title") == item.proposed)
+
+
+def identity_conflict(snapshot, contact, observed_at, *, item=None, research=None):
     now = identity(contact)
     if snapshot == now:
         return ""
     if snapshot.get("name") != now["name"]:
         return "The contact name changed. Verify the person's identity before using this evidence."
-    if snapshot.get("bank") != now["bank"]:
-        return "The employer changed. Check whether this suggestion applies to the new firm."
+    if snapshot.get("bank") != now["bank"] and not reviewed_employer_change(
+            snapshot, contact, observed_at, item, research):
+        return "The employer changed. This suggestion could not be linked to the current firm."
+    if snapshot.get("profile") == now["profile"] and snapshot.keys() == now.keys():
+        return ""
     # A reviewer can confirm LinkedIn while other fields from the same import
     # are still pending. Only trust an audited transition, never an unrelated edit.
     if (snapshot.keys() == now.keys() and Proposal.objects.filter(
@@ -311,7 +349,7 @@ def identity_conflict(snapshot, contact, observed_at):
 def stale_reason(item, contact):
     if item.original != current(contact, item.field):
         return "This field has already changed. Compare the current value with the suggestion before dismissing it."
-    return identity_conflict(item.identity, contact, item.observed_at)
+    return identity_conflict(item.identity, contact, item.observed_at, item=item)
 
 
 def serialize(item):
@@ -476,7 +514,7 @@ class DirectoryReviewViewSet(viewsets.ViewSet):
         return Response({"count": qs.count(), "results": [
             dict(id=row.pk, run_id=row.run_id, model=row.model, observed_at=row.observed_at,
                  contact_id=row.contact_id, name=row.contact.name, firm=current(row.contact, "bank"),
-                 designation=current(row.contact, "designation"), stale=bool(identity_conflict(row.identity, row.contact, row.observed_at)),
+                 designation=current(row.contact, "designation"), stale=bool(identity_conflict(row.identity, row.contact, row.observed_at, research=row)),
                  findings=row.findings) for row in rows
         ]})
 
@@ -647,6 +685,7 @@ class DirectoryReviewViewSet(viewsets.ViewSet):
         # This key is deliberately absent from AgentMeta, so imports cannot forge feedback.
         item.agent_meta = {**item.agent_meta, "reviewer_feedback": {
             "decision": decision,
+            **({"saved_bank_id": str(contact.bank_id)} if field == "bank" and decision != "reject" else {}),
             **({"manual_review": True} if data["manual_review"] else {}),
             "field": field,
             "reason": data.get("feedback_reason", ""),
