@@ -363,3 +363,23 @@ test('interrupted session resumes from committed tool results without repeating 
   assert.deepEqual(resumedTools, ['finish_investigation']);
   assert.equal(second.done.toolCalls, 2);
 });
+
+test('empty optional search gap reaches the host without validation failure', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-gap-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const mock = join(dir, 'mock.mjs');
+  writeFileSync(mock, `
+    globalThis.fetch = async () => Response.json({
+      choices: [{finish_reason:'tool_calls', message:{role:'assistant', content:null,
+        tool_calls:[{id:'s1',type:'function',function:{name:'search_brave',
+          arguments:JSON.stringify({query:'Ria Das Elm Capital',reason:'Verify the employer',gap:''})}}]}}]
+    });
+  `);
+  const result = await runSession(join(dir,'gap.sqlite3'), mock, {
+    type:'start', backend:'studio', model:'qwen/qwen3.5-9b', instance:'mock',
+    instructions:'Test search', prompt:'Try search', maxTurns:1,
+  }, () => ({ok:true,text:'{}'}));
+  assert.equal(result.code,0,result.stderr);
+  assert.equal(result.calls[0]?.name,'search_brave');
+  assert.equal(result.calls[0]?.args.gap,'');
+});

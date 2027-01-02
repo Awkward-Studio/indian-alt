@@ -237,7 +237,7 @@ Rules:
   preserve a populated field only when its source evidence supports the field's meaning.
   Reconcile contradictory fields explicitly, rather than choosing a value arbitrarily.
 - Identify the external source bank and primary external contact only when a source names them.
-- Ignore India Alternatives employees and addresses at @india-alt.com or @india-alternatives.com as external contacts.
+- Ignore India Alternatives employees and addresses at @india-alt.com, @india-alt.in, @india-alternatives.com, or @indiaalternatives.com as external contacts.
 - Do not infer priority unless the evidence explicitly supports urgency or strategic fit. Return null otherwise.
 - List every document used in metadata.documents_analyzed.
 - Put conflicts or uncertain interpretations in metadata.ambiguous_points.

@@ -138,3 +138,54 @@ class SearchConstraintTests(SimpleTestCase):
         results = SearXNGProviderService()._search_results(
             "site:example.org industry report filetype:pdf", 1, aggregate_engines=True)
         self.assertEqual([item["url"] for item in results], [target])
+
+
+@override_settings(SEARXNG_CACHE_TTL=0, AI_WEB_SEARCH_AUDIT_ENABLED=False,
+                   SEARXNG_BASE_URL="https://hosted.example",
+                   SEARXNG_FALLBACK_URL="http://localhost:8081",
+                   SEARXNG_FALLBACK_ENGINES=["bing", "duckduckgo"])
+class SearchFailoverTests(SimpleTestCase):
+    def setUp(self):
+        self.search = SearXNGProviderService()
+        self.get = self.enterContext(patch("ai_orchestrator.services.search_provider.requests.get"))
+        self.good = {"url": "https://reports.example/india.pdf", "title": "Cold chain logistics India"}
+
+    def response(self, **payload):
+        response = Mock(status_code=200)
+        response.json.return_value = payload
+        return response
+
+    def run_query(self):
+        return self.search.search_results(
+            "cold chain logistics site:reports.example filetype:pdf", num_results=1,
+            time_range="year", engine_subset=["brave"], aggregate_engines=True,
+            skip_intent_planning=True, context={"purpose": "industry reports", "sector": "Cold chain"})
+
+    def test_fallback_keeps_source_and_time_constraints(self):
+        for bad in [TimeoutError(), self.response(results="invalid"),
+                    self.response(results=[], unresponsive_engines=[["brave", "CAPTCHA"]]),
+                    self.response(results=[dict(self.good, title="India overview")])]:
+            with self.subTest(primary=bad):
+                self.get.reset_mock()
+                self.get.side_effect = [bad, self.response(results=[
+                    dict(self.good, url="https://other.example/india.pdf"),
+                    dict(self.good, url="https://reports.example/india.html"), self.good])]
+                self.assertEqual([hit["url"] for hit in self.run_query()], [self.good["url"]])
+                first, second = self.get.call_args_list
+                self.assertEqual(first.args[0], "https://hosted.example/search")
+                self.assertEqual(second.args[0], "http://localhost:8081/search")
+                self.assertEqual(second.kwargs["params"], dict(first.kwargs["params"], engines="bing,duckduckgo"))
+                self.assertEqual(self.search.last_status, "completed")
+
+    def test_primary_success_and_two_failures(self):
+        self.get.side_effect = [self.response(results=[self.good]), TimeoutError(), TimeoutError()]
+        self.assertEqual(len(self.run_query()), 1)
+        self.assertEqual(self.get.call_count, 1)
+        self.assertEqual(self.run_query(), [])
+        self.assertEqual(self.search.last_status, "failed")
+
+    def test_empty_is_distinct_from_outage(self):
+        self.get.return_value = self.response(results=[])
+        self.assertEqual(self.run_query(), [])
+        self.assertEqual(self.search.last_status, "no_results")
+        self.assertEqual(self.get.call_count, 2)

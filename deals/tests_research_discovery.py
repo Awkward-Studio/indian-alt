@@ -167,6 +167,14 @@ class ResearchDiscoveryServiceTests(SimpleTestCase):
         relevant = self.service.score_recommendation(dict(unrelated, title="Cold chain outlook"), **context)
         self.assertGreater(relevant["total_score"], result["total_score"])
 
+    def test_research_title_outweighs_snippet_only_match(self):
+        context = dict(company_name="", sector="Cold chain", industry="Logistics", cin="")
+        generic = {"title": "PDF Document1", "snippet": "Cold chain logistics", "search_score": 5}
+        direct = dict(generic, title="Cold chain report", search_score=0)
+        self.assertGreater(self.service.score_recommendation(direct, **context)["total_score"],
+                           self.service.score_recommendation(generic, **context)["total_score"])
+        self.assertEqual(self.service.publisher_name("pdf.example.org"), "pdf.example.org")
+
     def test_requires_deal_context_and_builds_cin_filing_query(self):
         with self.assertRaisesMessage(ValueError, "required"):
             self.service.discover(

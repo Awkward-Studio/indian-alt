@@ -1,0 +1,12 @@
+.git
+.env
+.env.*
+venv
+**/__pycache__
+private_directory_sync
+private_email_evidence
+private_financial_batches
+*.pem
+*.sqlite3*
+*.log
+agent-runtime/node_modules

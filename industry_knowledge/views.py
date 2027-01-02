@@ -156,7 +156,7 @@ class IndustryViewSet(viewsets.ModelViewSet):
             return Industry.objects.all()
 
         reconcile_industry_taxonomy()
-        counts_map = get_industry_deal_counts()
+        counts_map, sector_counts = get_industry_deal_counts()
         queryset = Industry.objects.select_related("parent").prefetch_related("documents", "news_articles", "sub_industries")
 
         search = self.request.query_params.get("search")
@@ -170,7 +170,9 @@ class IndustryViewSet(viewsets.ModelViewSet):
 
         for ind in industries:
             child_names = [child.name for child in ind.sub_industries.all()]
-            ind.deals_count = counts_map.get(ind.name.strip(), 0) + sum(counts_map.get(name.strip(), 0) for name in child_names)
+            ind.deals_count = counts_map[ind.name] + sum(counts_map[name] for name in child_names)
+            if ind.parent_id:
+                ind.deals_count += sector_counts[ind.parent.name, ind.name]
             ind.documents_count = ind.documents.count()
             ind.news_count = ind.news_articles.count()
 

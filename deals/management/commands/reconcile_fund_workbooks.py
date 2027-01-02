@@ -13,6 +13,7 @@ from openpyxl import load_workbook
 
 from accounts.models import Profile
 from contacts.models import Contact
+from contacts.services.external_directory import INTERNAL_DOMAINS as INTERNAL_EMAIL_DOMAINS
 from deals.models import Deal, FundClassificationSourceType, FundClassificationState
 from deals.services.receipt_date_evidence import ReceiptDateEvidenceService
 
@@ -24,7 +25,6 @@ DEFAULT_WORKBOOKS = (
 )
 MISSING_VALUES = {"", "-", "nan", "none", "n/a", "na", "not specified"}
 EMAIL_RE = re.compile(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", re.IGNORECASE)
-INTERNAL_EMAIL_DOMAINS = {"india-alt.com"}
 WORKBOOK_FIELDS = {
     "Deal Status", "Date of Receipt", "Deal Name", "Source",
     "Funding Ask (INR MILLION)", "Deal Team", "Industry", "Sector",

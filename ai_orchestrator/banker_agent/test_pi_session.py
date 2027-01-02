@@ -105,9 +105,10 @@ class PiSessionTests(unittest.TestCase):
             }
         ]
         bridge = ToolBridge(self.case)
+        gap = json.loads(bridge.dispatch("check_evidence", {})["text"])["unresolved_questions"][0]
         first = bridge.dispatch(
             "search_brave",
-            {"query": '"Ria Das" Elm Capital team', "reason": "Find team page"},
+            {"query": '"Ria Das" Elm Capital team', "reason": "Find team page", "gap": gap},
         )
         self.assertTrue(first["ok"])
         data = json.loads(first["text"])
@@ -261,7 +262,7 @@ class PiSessionTests(unittest.TestCase):
         rows = session_activity(dest)
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0][1], "Ria Das")
-        self.assertEqual(rows[0][6], 2)
+        self.assertEqual(rows[0][7], 2)
         self.assertTrue(rows[0][7])
 
     def test_date_context_freshness_unlimited_reads_and_staging_batch(self):
@@ -271,9 +272,11 @@ class PiSessionTests(unittest.TestCase):
         self.assertIn("recent_years", state)
         self.assertEqual(state["remaining_page_reads"], "unlimited")
 
+        self.case.sources.append(Source("snippet", self.page, "Ria Das at Elm Capital", 1700000000))
+        gap = json.loads(bridge.dispatch("check_evidence", {})["text"])["unresolved_questions"][0]
         bridge.dispatch(
             "search_brave",
-            {"query": '"Ria Das" Elm Capital move', "reason": "Check 2026 move", "freshness": "py"},
+            {"query": '"Ria Das" Elm Capital move', "reason": "Check 2026 move", "gap": gap, "freshness": "py"},
         )
         self.assertEqual(self.db.search.call_args.kwargs.get("freshness"), "py")
 

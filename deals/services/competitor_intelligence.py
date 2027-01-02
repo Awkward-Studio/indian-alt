@@ -5,7 +5,7 @@ from typing import Any
 
 from deals.models import Deal, VentureIntelligenceCompanyRelation, VentureIntelligenceRelationType
 from deals.services.screener import ScreenerCompanyService
-from deals.services.venture_intelligence import VentureIntelligenceService, is_valid_cin, normalize_cin
+from deals.services.venture_intelligence import VentureIntelligenceService, classify_company, is_valid_cin, normalize_cin
 
 logger = logging.getLogger(__name__)
 
@@ -513,6 +513,7 @@ def fetch_competitor_vi_profiles_for_deal(deal: Deal, resolved_competitors: list
                 "cin": profile.cin or cin,
                 "profile_id": str(profile.id),
                 "source_route": "private_vi",
+                "company_type": profile.company_type,
                 "data_source": getattr(profile, "data_source", "venture_intelligence"),
             })
         except Exception as exc:
@@ -566,6 +567,7 @@ def fetch_competitor_screener_profiles_for_deal(deal: Deal, public_competitors: 
                 "exchange": profile.exchange or exchange,
                 "profile_id": str(profile.id),
                 "source_route": "public_screener",
+                "company_type": "listed_public",
                 "data_source": "screener",
             })
         except Exception as exc:
@@ -596,7 +598,15 @@ def enrich_competitors_for_deal(deal: Deal, competitors: list[dict[str, str]], *
             private_candidates.append(resolved_item)
 
     cin_resolution = resolve_competitor_cins_for_deal(deal, private_candidates, limit=limit) if private_candidates else {"resolved": [], "failed": [], "skipped": []}
-    vi_fetch = fetch_competitor_vi_profiles_for_deal(deal, cin_resolution["resolved"], limit=limit)
+    # CIN resolution can contradict the discovery route. Never send a listed
+    # legal entity to the private provider just because of an earlier label.
+    private_resolved = []
+    for resolved_item in cin_resolution["resolved"]:
+        if _route_from_competitor(resolved_item) == "public_screener":
+            public_items.append({**resolved_item, "name": resolved_item.get("entity_name") or resolved_item["name"]})
+        else:
+            private_resolved.append(resolved_item)
+    vi_fetch = fetch_competitor_vi_profiles_for_deal(deal, private_resolved, limit=limit)
     screener_fetch = fetch_competitor_screener_profiles_for_deal(deal, public_items, limit=limit)
     enriched = [*vi_fetch["enriched"], *screener_fetch["enriched"]]
     failed = [*unknown_resolution["failed"], *cin_resolution["failed"], *vi_fetch["failed"], *screener_fetch["failed"]]
@@ -608,7 +618,7 @@ def enrich_competitors_for_deal(deal: Deal, competitors: list[dict[str, str]], *
         "steps": {
             "classification": {
                 "public_screener": len(public_items),
-                "private_vi": len(private_candidates),
+                "private_vi": len(private_resolved),
                 "unknown_resolved": len(unknown_resolution["resolved"]),
             },
             "unknown_cin_resolution": unknown_resolution,
@@ -656,11 +666,15 @@ def annotate_existing_competitors(deal: Deal, competitors: list[dict[str, str]])
         existing = existing or (existing_by_ticker.get(ticker_key) if ticker_key else None)
         existing = existing or existing_by_name.get(name.casefold())
         company_type = _normalize_company_type(item.get("company_type"))
-        if existing and getattr(existing.company_profile, "company_type", ""):
-            company_type = existing.company_profile.company_type
-        elif ticker or exchange or str(item.get("screener_url") or "").strip() or cin.startswith("L"):
+        if existing:
+            profile = existing.company_profile
+            company_type = classify_company(
+                profile.name, profile.listing_status, profile.cin,
+                ticker=profile.ticker, screener_url=profile.screener_url,
+            )
+        elif (ticker and item.get("screener_url")) or (is_valid_cin(cin) and cin.startswith("L")):
             company_type = "listed_public"
-        elif cin.startswith("U"):
+        elif is_valid_cin(cin) and cin.startswith("U"):
             company_type = "private"
         annotated.append({
             **item,

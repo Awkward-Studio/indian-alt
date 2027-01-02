@@ -26,7 +26,7 @@ class EmailDecisionService:
     def _clean_deal_title(value):
         """Keep the company/project identifier, not an email-subject tagline."""
         title = re.sub(r'^(?:(?:re|fw|fwd)\s*:\s*)+', '', str(value or '').strip(), flags=re.I)
-        title = title.splitlines()[0].strip()
+        title = title.split("\n", 1)[0].strip()
         # Mail subjects commonly use a pipe to separate the entity from a deal
         # description, round, or marketing sentence. The left side is the
         # stable identifier and works for any company/project name.
@@ -379,6 +379,26 @@ class EmailDecisionService:
                 'status': 'completed', 'method': 'ai_route', 'evidence': classification_evidence,
             },
             'match': match,
+        }
+
+    @classmethod
+    def initialize_name_only(cls, email, parts, *, supplemental_text=''):
+        """Propose a title from a bare legal company name for manual review."""
+        if supplemental_text.strip():
+            return None
+        subject = str(email.subject or '').strip()
+        if '|' in subject:
+            return None
+        title = cls._clean_deal_title(subject)
+        if not re.fullmatch(r"[\w][\w &.'()-]{1,195}\s(?:private limited|pvt\.? ltd\.?|limited|ltd\.?|llp)", title, re.I):
+            return None
+        lines = [line.strip() for part in parts for line in part.text.splitlines() if line.strip()]
+        if any(line.casefold() != title.casefold() for line in lines):
+            return None
+        return {
+            'deal_model_data': {'title': title},
+            'metadata': {'initialization_source': 'email_evidence', 'name_only': True,
+                         'ambiguous_points': ['Confirm the legal entity before adding public company information.']},
         }
 
     @classmethod

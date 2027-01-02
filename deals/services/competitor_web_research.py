@@ -110,6 +110,11 @@ class CompetitorWebResearchService:
         except Exception as exc:
             AIRuntimeService.finish_pipeline_stage(query_log, error=exc)
             raise
+        # Use the same market evidence for both routes. A sector comparison
+        # often names private operators alongside listed issuers.
+        market = max((industry or "", sector or ""), key=len) or query_plan_diagnostics.get("inferred_category")
+        if market:
+            research_queries["market"] = f"{company_name} peers comparison {location or 'India'}"[:300]
         AIRuntimeService.finish_pipeline_stage(
             query_log,
             result={"queries": research_queries, "planner": query_plan_diagnostics.get("source")},
@@ -138,17 +143,19 @@ class CompetitorWebResearchService:
                     result={
                         "branch": route,
                         "query": research_queries[route],
-                        "sources": sum(item.get("discovery_route") == route for item in evidence_results),
+                        "sources": sum(item.get("search_route") == route for item in evidence_results),
                     },
                 )
         if not evidence_results:
             return {
                 "competitors": [],
                 "response": "",
-                "message": "The public/private SearXNG queries returned no competitor evidence.",
+                "message": ("Search providers failed to return usable competitor evidence."
+                            if self._search_errors else "No relevant competitor evidence was found."),
                 "diagnostics": {
                     "search_queries": research_queries,
                     "query_plan": query_plan_diagnostics,
+                    "search_errors": self._search_errors,
                     "search_requests": len(research_queries),
                     "search_sources": 0,
                     "discovery_queries": list(research_queries.values()),
@@ -157,7 +164,7 @@ class CompetitorWebResearchService:
                 },
             }
 
-        search_source_count = len(evidence_results)
+        search_source_count = len({self.search_service.normalize_url(hit["url"]) for hit in evidence_results})
         page_log = self._start_stage("page_fetch", "Evidence page fetch")
         try:
             evidence_results = self._enrich_evidence(
@@ -173,6 +180,9 @@ class CompetitorWebResearchService:
             if item.get("page_content") and self.search_service.normalize_url(item.get("url"))
         })
         AIRuntimeService.finish_pipeline_stage(page_log, result={"fetched_pages": fetched_pages})
+        # The model context is bounded. Check the names it proposes against
+        # all retrieved sources, including corroborating pages outside that budget.
+        retrieved_sources = evidence_results
         evidence_results = self._limit_evidence_context(
             company_name=company_name,
             results=evidence_results,
@@ -255,13 +265,12 @@ class CompetitorWebResearchService:
                 limit=8,
                 include_cin=False,
             )
-            route_candidates = self._attach_matching_evidence(route_candidates, route_jobs[route][2])
+            route_candidates = self._attach_matching_evidence(route_candidates, retrieved_sources)
             extracted.extend({
                 **item,
                 "discovery_route": route,
             } for item in route_candidates)
         response = json.dumps(responses, ensure_ascii=False)
-        extracted = self._deduplicate(extracted)
         if not extracted:
             return {
                 "competitors": [],
@@ -271,6 +280,7 @@ class CompetitorWebResearchService:
                     "model": self.model,
                     "search_queries": research_queries,
                     "query_plan": query_plan_diagnostics,
+                    "search_errors": self._search_errors,
                     "search_requests": len(research_queries),
                     "search_sources": search_source_count,
                     "evidence_sources": len(evidence_results),
@@ -284,10 +294,8 @@ class CompetitorWebResearchService:
 
         grounding_log = self._start_stage("grounding", "Evidence grounding")
         try:
-            grounded = self._ground_candidates(
-                extracted,
-                evidence_results=evidence_results,
-                target_company_name=company_name,
+            grounded, peer_queries, peer_sources = self._check_peer_sources(
+                company_name, extracted, retrieved_sources
             )
         except Exception as exc:
             AIRuntimeService.finish_pipeline_stage(grounding_log, error=exc)
@@ -317,7 +325,11 @@ class CompetitorWebResearchService:
                 ),
             },
         )
-        grounded = self._balance_company_types(self._deduplicate(grounded), limit=10)
+        grounded = [item for item in grounded if not self._is_target(company_name, item["name"])]
+        grounded.sort(key=lambda item: (not item.get("screener_url"), item.get("company_type") == "unknown"))
+        grounded = self._deduplicate(grounded)
+        verification_queries, verification_sources = self._verify_private_entities(grounded)
+        grounded = self._balance_company_types(grounded, limit=10)
         classification_counts = {
             company_type: sum(item.get("company_type") == company_type for item in grounded)
             for company_type in ("listed_public", "private", "unknown")
@@ -325,23 +337,28 @@ class CompetitorWebResearchService:
 
         return {
             "competitors": grounded,
+            "competitor_lists": {
+                group: [item for item in grounded if item.get("company_type") == kind]
+                for group, kind in (("public", "listed_public"), ("private", "private"), ("review", "unknown"))
+            },
             "response": response,
             "diagnostics": {
                 "model": self.model,
                 "candidate_groups": candidate_groups,
                 "search_queries": research_queries,
                 "query_plan": query_plan_diagnostics,
-                "search_requests": len(research_queries),
+                "search_errors": self._search_errors,
+                "search_requests": len(research_queries) + len(verification_queries) + len(peer_queries),
                 "search_sources": search_source_count,
                 "evidence_sources": len(evidence_results),
                 "discovery_queries": list(research_queries.values()),
                 "discovery_sources": len(evidence_results),
-                "verification_queries": [],
-                "verification_sources": 0,
+                "verification_queries": peer_queries + verification_queries,
+                "verification_sources": verification_sources + peer_sources,
                 "page_fetches": fetched_pages,
                 "extraction_errors": extraction_errors,
-                "discovered_candidates": len(extracted),
-                "verified_candidates": len(grounded),
+                "discovered_candidates": len(self._deduplicate(extracted)),
+                "verified_candidates": len(grounded) - classification_counts["unknown"],
                 "classification_counts": classification_counts,
                 "minimum_target": {"listed_public": 4, "private": 4},
                 "minimum_target_met": (
@@ -350,6 +367,90 @@ class CompetitorWebResearchService:
                 ),
             },
         }
+
+    def _check_peer_sources(self, company_name, candidates, sources):
+        """Check single-source comparisons against independent business coverage."""
+        pending = []
+        grounded = self._ground_candidates(
+            candidates, evidence_results=sources, target_company_name=company_name,
+            unconfirmed=pending,
+        )
+        queries = []
+        extra = {}
+        supported = {self._canonical_key(item) for item in grounded}
+        for item in self._deduplicate(pending):
+            if len(queries) >= 3:
+                break
+            name = item["name"].strip()
+            if self._canonical_key(item) in supported or not re.fullmatch(r"[\w &.'()-]{3,100}", name):
+                continue
+            query = f'"{name}" "{company_name}" competitors India'
+            queries.append(query)
+            outcome = {}
+            try:
+                hits = self.search_service.search_results(
+                    query, num_results=6, aggregate_engines=True,
+                    engine_subset=self.search_service.engine_subset_for_query(query),
+                    context=self._search_context, skip_intent_planning=True, outcome=outcome,
+                )
+            except (requests.RequestException, TimeoutError, ValueError):
+                hits = []
+                outcome["status"] = "failed"
+            if outcome.get("status") == "failed":
+                self._search_errors["comparison"] = "Peer corroboration search failed."
+            for hit in hits:
+                extra[self.search_service.normalize_url(hit.get("url"))] = hit
+        if extra:
+            additional = list(extra.values())
+            combined = additional + sources
+            confirmed = self._ground_candidates(
+                self._attach_matching_evidence(pending, additional),
+                evidence_results=combined, target_company_name=company_name,
+            )
+            grounded.extend(confirmed)
+        return grounded, queries, len(extra)
+
+    def _verify_private_entities(self, candidates: list[dict]) -> tuple[list[str], int]:
+        """Look for an explicit legal name or ownership statement for unresolved peers."""
+        queries = []
+        sources = set()
+        unresolved = [item for item in candidates if item.get("company_type") == "unknown"]
+        for item in unresolved[:4]:
+            name = str(item["name"]).strip()
+            if not re.fullmatch(r"[\w &.'()-]{3,100}", name):
+                continue
+            query = f'"{name}" India legal entity private limited ownership'
+            queries.append(query)
+            try:
+                hits = self.search_service.search_results(
+                    query, num_results=5, aggregate_engines=True,
+                    engine_subset=self.search_service.engine_subset_for_query(query),
+                    context={"purpose": "competitor legal entity verification"},
+                    skip_intent_planning=True,
+                )
+            except (requests.RequestException, TimeoutError, ValueError):
+                continue
+            identity = re.escape(name)
+            for hit in hits:
+                url = self.search_service.normalize_url(hit.get("url"))
+                if not url:
+                    continue
+                sources.add(url)
+                text = " ".join(str(hit.get(key) or "") for key in ("title", "snippet"))
+                if not re.search(
+                    rf"\b{identity}\s+(?:(?:is (?:a |an )?)?(?:privately held|private company)|(?:private|pvt\.?) (?:limited|ltd))\b",
+                    text, re.I,
+                ):
+                    continue
+                if re.search(r"\b(?:formerly|merged|acquired|struck off|dissolved|listed on|subsidiary)\b", text, re.I):
+                    continue
+                item.update({
+                    "company_type": "private", "classification_confidence": 0.7,
+                    "classification_source": "Search evidence names a private entity. Confirm CIN before enrichment.",
+                    "evidence_urls": list(dict.fromkeys([url, *item.get("evidence_urls", [])])),
+                })
+                break
+        return queries, len(sources)
 
     def _plan_research_queries(
         self,
@@ -404,8 +505,12 @@ class CompetitorWebResearchService:
             parsed = json.loads(match.group(0) if match else raw)
             public_query = re.sub(r"\s+", " ", str(parsed.get("public_query") or "")).strip()[:350]
             private_query = re.sub(r"\s+", " ", str(parsed.get("private_query") or "")).strip()[:350]
-            if not public_query or not private_query:
-                raise ValueError("VM query planner returned empty queries")
+            if not public_query or not private_query or public_query.casefold() == private_query.casefold():
+                raise ValueError("Planner did not produce distinct public and private queries")
+            if not re.search(r"\b(listed|nse|bse|stocks|public)\b", public_query, re.I):
+                public_query = fallback_queries["public"]
+            if not re.search(r"\b(private|unlisted|startups)\b", private_query, re.I):
+                private_query = fallback_queries["private"]
             return {
                 "public": public_query,
                 "private": private_query,
@@ -423,6 +528,7 @@ class CompetitorWebResearchService:
 
     def _search_balanced_evidence(self, queries: dict[str, str]) -> list[dict]:
         results_by_route: dict[str, list[dict]] = {}
+        outcomes = {route: {} for route in queries}
         self._search_errors = {}
         with ThreadPoolExecutor(max_workers=max(1, len(queries))) as executor:
             futures = {
@@ -438,6 +544,7 @@ class CompetitorWebResearchService:
                     # request re-planning each branch while the inference
                     # worker may be processing document/report work.
                     skip_intent_planning=True,
+                    outcome=outcomes[route],
                 ): route
                 for route, query in queries.items()
             }
@@ -445,20 +552,28 @@ class CompetitorWebResearchService:
                 route = futures[future]
                 try:
                     results_by_route[route] = future.result() or []
+                    if outcomes[route].get("status") == "failed":
+                        self._search_errors[route] = "Search providers failed to return usable evidence."
                 except Exception as exc:
                     results_by_route[route] = []
-                    self._search_errors[route] = str(exc)[:500]
+                    self._search_errors[route] = type(exc).__name__
 
         merged: list[dict] = []
         seen_urls: set[tuple[str, str]] = set()
         for route in ("public", "private"):
-            for result in results_by_route.get(route, []):
-                normalized_url = self.search_service.normalize_url(result.get("url"))
-                route_url = (route, normalized_url)
-                if not normalized_url or route_url in seen_urls:
-                    continue
-                seen_urls.add(route_url)
-                merged.append({**result, "discovery_route": route})
+            primary = results_by_route.get(route, [])
+            market = results_by_route.get("market", [])
+            for index in range(max(len(primary), len(market))):
+                for branch, hits in ((route, primary), ("market", market)):
+                    if index >= len(hits):
+                        continue
+                    result = hits[index]
+                    normalized_url = self.search_service.normalize_url(result.get("url"))
+                    route_url = (route, normalized_url)
+                    if not normalized_url or route_url in seen_urls:
+                        continue
+                    seen_urls.add(route_url)
+                    merged.append({**result, "discovery_route": route, "search_route": branch})
         return merged
 
     def _infer(self, *, system: str, prompt: str, max_tokens: int) -> str:
@@ -738,6 +853,7 @@ class CompetitorWebResearchService:
         market = " ".join(value for value in [sector, industry] if value).strip()
         place = location or "India"
         business_focus = re.sub(r"\s+", " ", str(business_summary or "")).strip()[:180]
+        business_focus = re.sub(rf"\s+(?:in\s+)?{re.escape(place)}$", "", business_focus, flags=re.I)
         candidate_groups = candidate_groups or {}
         public_names = " OR ".join(f'"{name}"' for name in candidate_groups.get("public", []))
         private_names = " OR ".join(f'"{name}"' for name in candidate_groups.get("private", []))
@@ -749,8 +865,7 @@ class CompetitorWebResearchService:
                     f'({public_names}) {market} {place} NSE BSE listed ticker competitors'
                     if public_names
                     else (
-                        f"{place} listed companies NSE BSE ticker public stocks closest market "
-                        f"comparables for this business: {business_focus or market}"
+                        f"{company_name} competitors {place} listed peers NSE BSE {business_focus or market}"
                     )
                 ),
             ).strip()[:350],
@@ -857,16 +972,22 @@ Return one JSON object and no markdown:
         *,
         evidence_results: list[dict],
         target_company_name: str = "",
+        unconfirmed: list[dict] | None = None,
     ) -> list[dict]:
         evidence_by_url = {
             self.search_service.normalize_url(result.get("url")): " ".join([
                 str(result.get("title") or ""),
                 str(result.get("snippet") or ""),
-                str(result.get("page_content") or ""),
-            ]).casefold()
+                "\n" + str(result.get("page_content") or ""),
+            ])
             for result in evidence_results
             if self.search_service.normalize_url(result.get("url"))
         }
+        context = getattr(self, "_search_context", {})
+        market_words = set(re.findall(r"[a-z0-9]+", " ".join(
+            str(context.get(field) or "") for field in ("sector", "industry")
+        ).casefold()))
+        sector_context = {**context, "company": ""}
         grounded: list[dict] = []
         for candidate in candidates:
             candidate_name = str(candidate.get("name") or "").strip()
@@ -878,6 +999,8 @@ Return one JSON object and no markdown:
                 str(candidate.get("notes") or ""),
                 str(candidate.get("classification_source") or ""),
             ]).casefold()
+            if not candidate_key or "(merged)" in candidate_name.casefold() or self._is_target(target_company_name, candidate_name):
+                continue
             if target_tokens and target_tokens.issubset(candidate_tokens):
                 continue
             if any(marker in relationship_text for marker in (
@@ -896,22 +1019,51 @@ Return one JSON object and no markdown:
                 url for url in candidate.get("evidence_urls", [])
                 if self.search_service.normalize_url(url) in evidence_by_url
             ]
-            item = {**candidate, "evidence_urls": evidence_urls}
-            if not evidence_urls:
+            # Require the name and market evidence in the same passage.
+            name_parts = re.findall(r"[a-z0-9]+", candidate_name.casefold())
+            while name_parts and name_parts[-1] in {"limited", "private", "ltd", "pvt", "inc"}:
+                name_parts.pop()
+            if (not name_parts or set(name_parts) <= market_words
+                    or re.fullmatch(r"(?:bse|nse)\s*:\s*\w+|\d+", candidate_name, re.I)
+                    or re.fullmatch(r"[A-Z0-9]+EQ", candidate_name)):
                 continue
+            identity_pattern = re.compile(r"\b" + r"\W+".join(name_parts) + r"\b", re.I)
+            passages = []
+            supported_urls = []
+            publishers = set()
+            market_confirmed = False
+            for url in evidence_urls:
+                host = (urlparse(url).hostname or "").removeprefix("www.")
+                if "".join(name_parts) in host.split("."):
+                    continue
+                page = evidence_by_url[self.search_service.normalize_url(url)]
+                # Keep body paragraphs separate from the result headline.
+                # Unrelated stock tickers frequently appear in page navigation.
+                for passage in re.split(r"\n+|(?<=[.!?])\s+(?=[A-Z])", page):
+                    match = identity_pattern.search(passage)
+                    if not match:
+                        continue
+                    passage = passage[max(0, match.start() - 140):match.end() + 140]
+                    if SearXNGProviderService.matches_topic(context, passage):
+                        market_confirmed |= SearXNGProviderService.matches_topic(sector_context, passage)
+                        publishers.add(host)
+                        passages.append(passage.casefold())
+                        if url not in supported_urls:
+                            supported_urls.append(url)
+            # Broad valuation peer lists often span unrelated industries.
+            # A single list needs explicit business evidence for this market.
+            if not passages:
+                continue
+            if not market_confirmed and len(publishers) < 2:
+                if unconfirmed is not None:
+                    unconfirmed.append({**candidate, "evidence_urls": supported_urls})
+
+                continue
+            evidence_urls = supported_urls
+            item = {**candidate, "evidence_urls": evidence_urls}
             confidence = item.get("classification_confidence")
             confidence = float(confidence) if isinstance(confidence, (int, float)) else 0.0
-            evidence_text = " ".join(
-                evidence_by_url[self.search_service.normalize_url(url)]
-                for url in evidence_urls
-            )
-            name_tokens = [
-                token for token in re.findall(r"[a-z0-9]+", candidate_name.casefold())
-                if len(token) > 2 and token not in {"limited", "private", "company", "group"}
-            ]
-            matched_name_tokens = sum(token in evidence_text for token in name_tokens)
-            if not name_tokens or matched_name_tokens < min(2, len(name_tokens)):
-                continue
+            evidence_text = " ".join(passages)
             ticker_symbols = [
                 token.removesuffix(".ns").removesuffix(".bo")
                 for token in re.findall(r"[a-z0-9.]+", str(item.get("ticker") or "").casefold())
@@ -921,9 +1073,11 @@ Return one JSON object and no markdown:
                 re.search(rf"\b{re.escape(symbol)}\b", evidence_text)
                 for symbol in ticker_symbols
             )
+            listing_pattern = r"\b(?:listed|ticker|nse|bse|stock exchange|publicly traded)\b"
             listing_is_evidenced = any(
-                marker in evidence_text
-                for marker in ("listed", "ticker", " nse", " bse", "stock exchange", "publicly traded")
+                re.search(listing_pattern, passage)
+                and any(re.search(rf"\b{re.escape(symbol)}\b", passage) for symbol in ticker_symbols)
+                for passage in passages
             )
             name_tokens = set(re.findall(r"[a-z0-9]+", str(item.get("name") or "").casefold()))
             ticker_matches_identity = any(symbol in name_tokens for symbol in ticker_symbols)
@@ -951,9 +1105,14 @@ Return one JSON object and no markdown:
                 and bool(evidence_urls)
                 and not parent_only_claim
             )
+            # A listing or ownership claim for a neighbour on a comparison
+            # page cannot establish this candidate's status.
+            identity = r"\W+".join(map(re.escape, re.findall(r"[a-z0-9]+", candidate_name.casefold())))
             private_is_evidenced = any(
-                marker in evidence_text
-                for marker in ("private company", "privately held", "not publicly traded", "private stock", "private valuation")
+                re.search(rf"\b{identity}\b", sentence)
+                and re.search(r"\b(private company|privately held|privately owned|not publicly traded|unlisted|(?:private|pvt\.?) (?:ltd|limited))\b", sentence)
+                for passage in passages
+                for sentence in re.split(r"[.!?;\n]", passage)
             )
             is_supported_private = (
                 item.get("company_type") == "private"
@@ -972,6 +1131,17 @@ Return one JSON object and no markdown:
                 })
             grounded.append(item)
         return grounded
+
+    @staticmethod
+    def _is_target(target: str, candidate: str) -> bool:
+        from deals.services.screener import _company_match_key, _SCREENER_SEARCH_ALIASES
+
+        def legal_key(name):
+            key = _company_match_key(name)
+            aliases = _SCREENER_SEARCH_ALIASES.get(key)
+            return _company_match_key(aliases[0]) if aliases else key
+
+        return bool(target) and legal_key(target) == legal_key(candidate)
 
     @staticmethod
     def _canonical_key(candidate: dict) -> str:
@@ -999,20 +1169,20 @@ Return one JSON object and no markdown:
         enriched = []
         for candidate in candidates:
             name = str(candidate.get("name") or "").casefold().strip()
-            name_tokens = [token for token in re.findall(r"[a-z0-9]+", name) if len(token) > 2]
+            name_tokens = [token for token in re.findall(r"[a-z0-9]+", name)
+                           if len(token) > 2 and token not in {"private", "limited", "ltd", "pvt"}]
             urls = list(candidate.get("evidence_urls") or [])
             for result in evidence_results:
                 haystack = " ".join([
                     str(result.get("title") or ""),
                     str(result.get("snippet") or ""),
+                    str(result.get("page_content") or ""),
                 ]).casefold()
                 if name_tokens and all(token in haystack for token in name_tokens):
                     url = str(result.get("url") or "").strip()
                     if url and url not in urls:
                         urls.append(url)
-                if len(urls) >= 3:
-                    break
-            enriched.append({**candidate, "evidence_urls": urls[:3]})
+            enriched.append({**candidate, "evidence_urls": urls})
         return enriched
 
     @classmethod
@@ -1021,9 +1191,12 @@ Return one JSON object and no markdown:
         seen: set[str] = set()
         for candidate in candidates:
             key = cls._canonical_key(candidate)
-            if not key or key in seen:
+            identifiers = {key}
+            if candidate.get("ticker") and candidate.get("screener_url"):
+                identifiers.add("symbol:" + candidate["ticker"].upper())
+            if not key or identifiers & seen:
                 continue
-            seen.add(key)
+            seen.update(identifiers)
             results.append(candidate)
         return results
 
@@ -1040,15 +1213,12 @@ Return one JSON object and no markdown:
             index
             for index, item in enumerate(candidates)
             if (
-                item.get("discovery_route") == "public"
-                or item.get("company_type") == "listed_public"
+                item.get("company_type") != "private"
                 or item.get("ticker")
                 or item.get("exchange")
             )
         ]
-        # Screener rate-limits bursts aggressively. Private-route candidates do
-        # not need a listing lookup, and two workers keep the public validation
-        # useful without turning transient 429s into a classification decision.
+        # Bound parallel calls and check uncertain candidates from either route.
         with ThreadPoolExecutor(max_workers=min(2, len(lookup_indexes) or 1)) as executor:
             futures = {
                 executor.submit(
@@ -1056,7 +1226,7 @@ Return one JSON object and no markdown:
                     str(candidates[index].get("name") or ""),
                     ticker=str(candidates[index].get("ticker") or ""),
                     exchange=str(candidates[index].get("exchange") or ""),
-                    resolve_fallback=True,
+                    resolve_fallback=False,
                     raise_on_error=True,
                 ): index
                 for index in lookup_indexes
@@ -1075,6 +1245,7 @@ Return one JSON object and no markdown:
             if match:
                 confirmed.append({
                     **item,
+                    "name": match.get("company_name") or item["name"],
                     "company_type": "listed_public",
                     "classification_confidence": max(
                         float(item.get("classification_confidence") or 0),
@@ -1096,7 +1267,7 @@ Return one JSON object and no markdown:
                         or "Listing classification retained because Screener validation was temporarily unavailable."
                     ),
                 })
-            elif item.get("discovery_route") == "private" and item.get("company_type") in {"private", "unknown"}:
+            elif item.get("company_type") == "private":
                 confirmed.append({
                     **item,
                     "company_type": "private",
@@ -1131,13 +1302,10 @@ Return one JSON object and no markdown:
         private = [item for item in candidates if item.get("company_type") == "private"]
         unknown = [item for item in candidates if item.get("company_type") not in {"listed_public", "private"}]
 
-        # Reserve four slots for each verified route. Fill the remaining slots
-        # evenly from verified candidates before including unverified results.
-        selected = [*public[:4], *private[:4]]
-        selected_ids = {id(item) for item in selected}
-        remaining = [
-            item
-            for item in [*public[4:5], *private[4:5], *public[5:], *private[5:], *unknown]
-            if id(item) not in selected_ids
-        ]
-        return [*selected, *remaining][:limit]
+        # Interleave both lists before including unresolved candidates.
+        selected = []
+        for index in range(max(len(public), len(private))):
+            for group in (public, private):
+                if index < len(group):
+                    selected.append(group[index])
+        return [*selected, *unknown][:limit]

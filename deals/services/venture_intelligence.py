@@ -57,6 +57,19 @@ def is_valid_cin(value):
     return bool(CIN_PATTERN.match(normalize_cin(value)))
 
 
+def classify_company(name, listing_status, cin, *, ticker=None, screener_url=None):
+    """The private route covers unlisted companies, including unlisted PLCs."""
+    if "(merged)" in str(name or "").casefold():
+        return "unknown"
+    status = str(listing_status or "").strip().casefold()
+    code = normalize_cin(cin) if is_valid_cin(cin) else ""
+    listed = status in {"listed", "public listed", "listed public"} or code.startswith("L") or bool(ticker and screener_url)
+    unlisted = status in {"private", "unlisted", "not listed"} or code.startswith("U")
+    if listed == unlisted:
+        return "unknown"
+    return "listed_public" if listed else "private"
+
+
 def company_name_candidates(company_name):
     raw_name = str(company_name or "").strip()
     if not raw_name:
@@ -359,6 +372,9 @@ class VentureIntelligenceService:
             try:
                 data = self.fetch_company_details(cin=candidate_cin)
                 profile = data.get("results", {}).get("profile", {}) or {}
+                returned_cin = normalize_cin(profile.get("cin"))
+                if not returned_cin or returned_cin != candidate_cin:
+                    raise ValueError("VI profile CIN does not match the requested company.")
                 return data, {
                     **resolution,
                     **cin_candidate,
@@ -498,9 +514,11 @@ class VentureIntelligenceService:
             city_name = city_dict
 
         # Create or update VentureIntelligenceCompanyProfile
-        cin_val = profile_data.get("cin") or resolved_cin
+        cin_val = normalize_cin(profile_data.get("cin") or resolved_cin)
+        if resolved_cin and cin_val != normalize_cin(resolved_cin):
+            raise ValueError("VI profile CIN differs from the resolved company.")
         listing_status = profile_data.get("listing_status") or cfs_profile_data.get("listing_status")
-        company_type = "listed_public" if str(listing_status or "").strip().lower() in {"listed", "public", "public listed"} or normalize_cin(cin_val).startswith("L") else "private"
+        company_type = classify_company(profile_data.get("name") or company_name, listing_status, cin_val)
         vi_profile, _ = VentureIntelligenceCompanyProfile.objects.update_or_create(
             cin=cin_val,
             defaults={
@@ -745,9 +763,10 @@ class VentureIntelligenceService:
         all_execs.extend(profile_data.get("board_info", []) or [])
         
         created_contacts = []
+        from contacts.services.external_directory import is_placeholder_contact_name
         for exec_data in all_execs:
-            exec_name = exec_data.get("name")
-            if not exec_name:
+            exec_name = str(exec_data.get("name") or "").strip()
+            if not exec_name or is_placeholder_contact_name(exec_name):
                 continue
             
             # Create or update contact

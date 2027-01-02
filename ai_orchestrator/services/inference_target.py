@@ -32,11 +32,18 @@ def apply_inference_target(getter=None, environ=None):
     target = getter("AI_INFERENCE_TARGET", "").strip().lower()
     if not target:
         return ""  # Existing deployments retain their unprefixed configuration.
-    if target not in {"h100", "t4"}:
-        raise ValueError("AI_INFERENCE_TARGET must be h100 or t4.")
+    if target not in {"h100", "t4", "mac"}:
+        raise ValueError("AI_INFERENCE_TARGET must be h100, t4 or mac.")
     prefix = target.upper() + "_"
     values = {key: getter(prefix + key, None) for key in PROFILE_KEYS}
-    missing = [prefix + key for key in REQUIRED_KEYS if not values[key]]
+    required = REQUIRED_KEYS
+    if target == "mac":
+        required += ("DOC_PROCESSOR_URL", "EMBEDDING_MODEL", "RERANKER_MODEL")
+        values.update(AI_VM_CONTROL_ENABLED="false", AI_SLOT_TRANSPORT_ENABLED="false",
+                      AZURE_VM_NAME="", INFERENCE_TEXT_CONTAINER="", INFERENCE_SSH_HOST="",
+                      VLLM_EMBEDDING_URL=values["EMBEDDING_BASE_URL"],
+                      VLLM_EMBEDDING_MODEL=values["EMBEDDING_MODEL"])
+    missing = [prefix + key for key in required if not (values[key] or "").strip()]
     if missing:
         raise ValueError("Missing inference profile settings: " + ", ".join(missing))
     # A T4 profile must never inherit the H100 tunnel or planner model.

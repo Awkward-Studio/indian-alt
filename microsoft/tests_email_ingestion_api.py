@@ -30,6 +30,32 @@ class EmailIngestionAPITests(TestCase):
         self.run = Evidence.snapshot(self.email)
         self.url = f'/api/microsoft/emails/emails/{self.email.id}/'
 
+    def test_bare_company_name_reaches_review_when_model_is_offline(self):
+        email = Email.objects.create(email_account=self.email.email_account, graph_id="bare-company",
+                                     subject="Fwd: Zircon Materials LLP", body_text="Zircon Materials LLP")
+        run = Evidence.snapshot(email)
+        Ingestion.process(run.id, use_ai=False, stop_after_decision=True)
+        run.refresh_from_db()
+        self.assertEqual(run.status, "needs_review")
+        self.assertEqual(run.match["initialization"]["deal_model_data"], {"title": "Zircon Materials LLP"})
+        self.assertFalse(Deal.objects.filter(title="Zircon Materials LLP").exists())
+        self.assertFalse(run.email.deal_id)
+
+    def test_separate_forward_cannot_create_a_duplicate_legal_name(self):
+        title = "Zircon Materials LLP"
+        Deal.objects.create(title=title)
+        email = Email.objects.create(email_account=self.email.email_account, graph_id="repeated-name",
+                                     subject=f"Fwd: {title}", body_text=title)
+        run = Evidence.snapshot(email)
+        Ingestion.process(run.id, use_ai=False, stop_after_decision=True)
+        run.refresh_from_db()
+        response = self.client.post(f'/api/microsoft/emails/emails/{email.id}/ingestion-confirm/', {
+            'run_id': str(run.id), 'expected_revision': run.revision,
+            'create_new_deal': True, 'classification': 'NORMAL_EMAIL',
+        }, format='json')
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertEqual(Deal.objects.filter(title=title).count(), 1)
+
     def test_anonymous_cannot_read_status(self):
         self.client.force_authenticate(None)
         self.assertIn(self.client.get(self.url + 'ingestion/').status_code, [401, 403])

@@ -105,10 +105,26 @@ function buildTool(name, description, parameters, { replay = 'unsafe', terminate
   });
 }
 
-function buildExtension() {
+function buildExtension(storedOnly = false) {
   return defineExtension({
     name: 'banker-research',
     tools: [
+      buildTool(
+        'get_investigation_summary',
+        'Get the saved verdict, source IDs, remaining budgets, ranked next URLs, and recent actions.',
+        obj({}), { replay: 'safe' },
+      ),
+      buildTool(
+        'find_evidence',
+        'Locate literal professional terms or the subject name within saved pages and passages. Never fetches URLs.',
+        obj({ phrase: opt(str({ minLength: 2, maxLength: 100 })), offset: opt(int({ minimum: 0 })) }),
+        { replay: 'safe' },
+      ),
+      buildTool(
+        'compare_claims',
+        'Compare competing employer, designation and publisher evidence with source IDs.',
+        obj({}), { replay: 'safe' },
+      ),
       buildTool(
         'get_case_state',
         'Inspect the current banker investigation state: today_local, today_utc, current_year, recent_years, contact name, recorded firm, known employer domain, remaining paid Brave searches, remaining page reads (or "unlimited"), counts of sources and unread URLs, and queries already attempted.',
@@ -117,7 +133,7 @@ function buildExtension() {
       ),
       buildTool(
         'list_sources',
-        'List numbered evidence passages collected so far for this banker, including observed_at, age_days, and year_mentions. Use filter "named" for passages mentioning the banker, "employer" for employer-owned pages, or "all" for everything. Returns rich previews; use read_sources to inspect complete untruncated pages in one batch.',
+        'List numbered evidence passages collected so far for this banker, including observed_at, age_days, and year_mentions. Use filter "named" for passages mentioning the banker, "employer" for employer-owned pages, or "all" for everything. Returns rich previews; use read_sources to inspect windows around the named banker.',
         obj({
           filter: opt(oneOf(['named', 'employer', 'all'])),
           offset: opt(int({ minimum: 0 })),
@@ -127,9 +143,10 @@ function buildExtension() {
       ),
       buildTool(
         'read_sources',
-        'Read the COMPLETE untruncated text of multiple evidence sources in one single batch call (up to 10 source IDs, ~12,000 chars total). Use this to inspect full employer pages, biographies, PDFs, and conflicting articles together before deciding.',
+        'Read evidence windows around the named person. Up to 8000 characters total. Use offset=0 to begin at the start or next_offset to continue one source.',
         obj({
           source_ids: arr(int({ minimum: 1 }), { minItems: 1, maxItems: 10 }),
+          offset: opt(int({ minimum: 0 })),
         }),
         { replay: 'safe' },
       ),
@@ -151,15 +168,16 @@ function buildExtension() {
       ),
       buildTool(
         'open_all_eligible_pages',
-        'Open every currently unread eligible search-result URL in order (cached first, respecting safety rules). Returns a summary of opened, cached, failed, and skipped pages plus newly added passage count.',
+        'Read a ranked batch of up to four pages initially, then two at a time. Stops early for strong evidence or a conflict. Reassess before requesting another batch.',
         obj({}),
         { replay: 'unsafe' },
       ),
       buildTool(
         'search_brave',
-        'Run one materially different public web search via Brave. Costs one paid credit from the capped SQLite ledger. Use quoted full name (e.g. "Abhishek Agarwal"). To search an official firm site, use site:<domain> "Full Name" (not a bare domain). Use freshness="py" (past year) or "pm" (past month) when checking recent moves or verifying whether an undated role is current; default "any" for general team pages.',
+        'Run one materially different public web search via Brave whenever you need fresh evidence, dated proof, or move confirmation (no need to read every unread page or pass check_evidence first). Costs one paid credit from the capped SQLite ledger. Use quoted full name (e.g. "Abhishek Agarwal"). To search an official firm site, use site:<domain> "Full Name" (not a bare domain). ALWAYS use freshness="any" for your first search on a banker so evergreen team pages and profiles are not dropped; reserve freshness="py" or "pm" for follow-up recency checks.',
         obj({
           query: str({ minLength: 3, maxLength: 150 }),
+          gap: opt(str({ maxLength: 200 })),
           reason: str({ minLength: 3, maxLength: 200 }),
           freshness: opt(oneOf(['any', 'pw', 'pm', 'py'])),
         }),
@@ -175,6 +193,7 @@ function buildExtension() {
         'finish_investigation',
         'Submit your final grounded conclusion for human review and end the session. Rejected if status, title, employer, or source_ids violate the evidence rules; inspect the error message and revise or search further if rejected.',
         obj({
+          snapshot: opt(str({ maxLength: 128 })),
           status: oneOf(['review', 'corroborated', 'title_lead', 'lead', 'conflict', 'unresolved']),
           employer: str({ maxLength: 120 }),
           title: str({ maxLength: 160 }),
@@ -184,7 +203,13 @@ function buildExtension() {
         }),
         { replay: 'safe', terminateOnAccept: true },
       ),
-    ],
+      buildTool(
+        'propose_claim',
+        'Submit an exact employer appointment, staff card or career-change biography for human review. Quote the name and full role verbatim.',
+        obj({source_id: int({ minimum: 1 }), employer: str({maxLength: 160}), title: str({maxLength: 180}), quote: str({maxLength: 700})}),
+        { replay: 'safe' },
+      ),
+    ].filter(tool => !storedOnly || ['check_evidence', 'read_sources', 'propose_claim', 'finish_investigation'].includes(tool.name)),
   });
 }
 
@@ -283,14 +308,17 @@ async function run() {
   const baseUrl = start.baseUrl || (backend === 'studio' ? DEFAULT_STUDIO_URL : DEFAULT_OLLAMA_URL);
   const contextWindow = Number.isInteger(start.contextWindow) && start.contextWindow >= 2048 ? start.contextWindow : 8192;
   const maxTokens = Number.isInteger(start.maxTokens) && start.maxTokens >= 128 ? start.maxTokens : 2048;
-  const maxTurns = Number.isInteger(start.maxTurns) && start.maxTurns >= 1 ? start.maxTurns : 20;
+  const maxTurns = Number.isInteger(start.maxTurns) && start.maxTurns >= 1 ? start.maxTurns : 200;
   const requestId = String(start.requestId || 'session');
   const prompt = String(start.prompt || '');
   const instructions = String(start.instructions || '');
   const disableReasoning = start.disableReasoning !== false;
 
   const registry = createRegistry();
-  const ext = buildExtension();
+  const competitor = start.workflow === 'competitor-replay';
+  const ext = competitor
+    ? (await import('./competitor-replay.mjs')).competitorExtension(buildTool)
+    : buildExtension(start.storedEvidenceOnly === true);
   registry.install(ext);
 
   let assistantTurn = 0;
@@ -316,6 +344,7 @@ async function run() {
         },
       ],
       api: createLocalToolApi({
+        structuredTools: backend === "ollama" && start.storedEvidenceOnly === true,
         backend,
         baseUrl,
         targetModel,
@@ -390,7 +419,7 @@ async function run() {
     let result = null;
     let reused = false;
 
-    if (existing.length > 0 && hasAcceptedFinish(existing)) {
+    if (start.resumeAccepted !== false && existing.length > 0 && hasAcceptedFinish(existing)) {
       reused = true;
       result = { status: 'done', reason: 'already_finished' };
     } else if (existing.length > 0 && start.resume !== false) {
@@ -402,7 +431,7 @@ async function run() {
           {
             type: 'input',
             content:
-              'Continue this banker investigation from the tool results above. Do not repeat completed searches or page reads. Call check_evidence, then call finish_investigation once ready.',
+              competitor ? 'Continue the saved competitor investigation. Review evidence before finishing.' : 'Continue this banker investigation from the tool results above. Do not repeat completed searches or page reads. Call check_evidence, then call finish_investigation once ready.',
             requestId: `${requestId}-resume-${existing.length}`,
           },
           ctx,

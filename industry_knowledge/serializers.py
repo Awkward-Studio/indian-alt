@@ -4,6 +4,7 @@ from deals.models import Deal, DealDocument
 from meetings.models import MeetingNote
 from .models import IATheme, Industry, IndustryDocument, IndustryNewsArticle, KnowledgeDocument, NewsArticle, NewsSource
 from .permissions import is_admin
+from .services import industry_deals
 
 
 class KnowledgeDocumentSerializer(serializers.ModelSerializer):
@@ -220,13 +221,12 @@ class IndustryDetailSerializer(serializers.ModelSerializer):
         ]
 
     def get_deals_count(self, obj):
-        names = [obj.name, *obj.sub_industries.values_list("name", flat=True)]
-        return Deal.objects.filter(industry__in=names).count()
+        return industry_deals(obj).count()
 
     def get_sub_industries(self, obj):
         children = list(obj.sub_industries.select_related("parent").prefetch_related("documents", "news_articles"))
         for child in children:
-            child.deals_count = Deal.objects.filter(industry=child.name).count()
+            child.deals_count = industry_deals(child).count()
             child.documents_count = child.documents.count()
             child.news_count = child.news_articles.count()
         return IndustryListSerializer(children, many=True, context=self.context).data
@@ -242,6 +242,5 @@ class IndustryDetailSerializer(serializers.ModelSerializer):
         return IndustryNewsArticleSerializer(rows, many=True, context=self.context).data
 
     def get_deals(self, obj):
-        names = [obj.name, *obj.sub_industries.values_list("name", flat=True)]
-        deals = Deal.objects.filter(industry__in=names).order_by("-received_at", "-created_at")
+        deals = industry_deals(obj).order_by("-received_at", "-created_at")
         return DealSummaryForIndustrySerializer(deals, many=True).data

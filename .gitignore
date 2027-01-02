@@ -101,3 +101,5 @@ data/
 private_email_evidence/
 
 private_financial_batches/
+
+/private_directory_sync/

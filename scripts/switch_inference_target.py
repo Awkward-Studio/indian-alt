@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import sys
 from pathlib import Path
 import subprocess
 
@@ -20,7 +21,7 @@ def railway(*args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("target", choices=("h100", "t4"))
+    parser.add_argument("target", choices=("h100", "t4", "mac"))
     options = parser.parse_args()
     project = json.loads(railway("status", "--json"))
     if project.get("id") != PROJECT:
@@ -28,10 +29,9 @@ def main():
     railway("environment", "production")
     for service in SERVICES:
         variables = json.loads(railway("variable", "list", "--service", service, "--environment", ENVIRONMENT, "--json"))
-        prefix = options.target.upper() + "_"
-        required = ("VLLM_BASE_URL", "VLLM_TEXT_MODEL", "EMBEDDING_BASE_URL", "RERANKER_BASE_URL", "AI_SLOT_TRANSPORT_ENABLED", "CHAT_MODEL_CONTEXT_TOKENS")
-        if not all(variables.get(prefix + key) for key in required):
-            raise RuntimeError("The selected inference profile is incomplete. Neither service was changed.")
+        sys.path.insert(0, str(ROOT))
+        from ai_orchestrator.services.inference_target import apply_inference_target
+        apply_inference_target(environ={**variables, "AI_INFERENCE_TARGET": options.target})
     for service in SERVICES:
         railway("variable", "set", "AI_INFERENCE_TARGET=" + options.target,
                 "--service", service, "--environment", ENVIRONMENT, "--skip-deploys")

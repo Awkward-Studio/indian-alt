@@ -296,21 +296,30 @@ def reconcile_industry_taxonomy() -> dict:
     return {"duplicates_merged": merged}
 
 
-def get_industry_deal_counts() -> dict[str, int]:
-    """Return mapping of cleaned industry name to number of deals."""
+def industry_deals(industry):
+    """Support both historical child labels and explicit industry/sector pairs."""
+    from django.db.models import Q
     from deals.models import Deal
-    from django.db.models import Count
-    from django.db.models.functions import Trim
 
-    rows = (
-        Deal.objects.exclude(industry__isnull=True)
-        .exclude(industry="")
-        .annotate(clean_ind=Trim("industry"))
-        .values("clean_ind")
-        .annotate(cnt=Count("id"))
-        .values_list("clean_ind", "cnt")
-    )
-    return dict(rows)
+    names = [industry.name, *industry.sub_industries.values_list("name", flat=True)]
+    match = Q(industry__in=names)
+    if industry.parent_id:
+        match |= Q(industry=industry.parent.name, sector=industry.name)
+    return Deal.objects.filter(match)
+
+
+def get_industry_deal_counts():
+    """Keep sector matches separate so parent totals count each deal once."""
+    from collections import Counter
+    from django.db.models import Count
+    from deals.models import Deal
+
+    direct, pairs = Counter(), Counter()
+    rows = Deal.objects.order_by().values("industry", "sector").annotate(total=Count("id"))
+    for row in rows:
+        direct[row["industry"]] += row["total"]
+        pairs[row["industry"], row["sector"]] = row["total"]
+    return direct, pairs
 
 
 def pull_industry_news(industry, limit: int = 15):

@@ -385,6 +385,8 @@ AI_INFERENCE_QUEUE_LEASE_TTL = config('AI_INFERENCE_QUEUE_LEASE_TTL', default=36
 AI_SLOT_POLL_SECONDS = config('AI_SLOT_POLL_SECONDS', default=1.0, cast=float)
 AI_SLOT_RESPONSE_GRACE_SECONDS = config('AI_SLOT_RESPONSE_GRACE_SECONDS', default=60.0, cast=float)
 AI_AUDIT_BROADCAST_TIMEOUT = config('AI_AUDIT_BROADCAST_TIMEOUT', default=3.0, cast=float)
+SEARXNG_FALLBACK_ENGINES = config('SEARXNG_FALLBACK_ENGINES', default='', cast=Csv())
+SEARXNG_FALLBACK_URL = config('SEARXNG_FALLBACK_URL', default='').strip().rstrip('/')
 SEARXNG_BASE_URL = config('SEARXNG_BASE_URL', default='http://localhost:8081').rstrip('/')
 SEARXNG_TIMEOUT = config('SEARXNG_TIMEOUT', default=15, cast=float)
 SEARXNG_MAX_RESULTS = config('SEARXNG_MAX_RESULTS', default=30, cast=int)

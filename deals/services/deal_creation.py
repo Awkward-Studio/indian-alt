@@ -305,46 +305,58 @@ class DealCreationService:
             contact_data = source_relationships.get("primary_contact")
             if isinstance(contact_data, dict) and (contact_data.get("name") or contact_data.get("email")) and can_write('primary_contact', deal.primary_contact):
                 from contacts.models import Contact
-                email = contact_data.get("email")
-                name = contact_data.get("name")
-                contact = None
-                if email:
-                    contact = Contact.objects.filter(email__iexact=email).first()
-                if not contact and name:
-                    contact = Contact.objects.filter(name__iexact=name, bank=deal.bank).first()
-                
-                if not contact:
-                    contact = Contact.objects.create(
-                        name=name or email,
-                        email=email,
-                        bank=deal.bank,
-                        designation=contact_data.get("designation"),
-                        linkedin_url=contact_data.get("linkedin_url"),
-                        phone=contact_data.get("phone"),
-                        location=contact_data.get("location"),
-                    )
-                if deal.primary_contact != contact:
-                    previous_values['primary_contact'] = deal.primary_contact
-                    deal.primary_contact = contact
-                    changed_fields.append('primary_contact')
+                from contacts.services.external_directory import (
+                    is_valid_external_contact,
+                    sanitize_contact_email,
+                )
+                raw_email = contact_data.get("email")
+                email = sanitize_contact_email(raw_email)
+                name = str(contact_data.get("name") or "").strip() or None
+                if is_valid_external_contact(name=name, email=raw_email):
+                    contact = None
+                    if email:
+                        contact = Contact.objects.filter(email__iexact=email).first()
+                    if not contact and name:
+                        contact = Contact.objects.filter(name__iexact=name, bank=deal.bank).first()
+
+                    if not contact:
+                        contact = Contact.objects.create(
+                            name=name or email,
+                            email=email,
+                            bank=deal.bank,
+                            designation=contact_data.get("designation"),
+                            linkedin_url=contact_data.get("linkedin_url"),
+                            phone=contact_data.get("phone"),
+                            location=contact_data.get("location"),
+                        )
+                    if deal.primary_contact != contact:
+                        previous_values['primary_contact'] = deal.primary_contact
+                        deal.primary_contact = contact
+                        changed_fields.append('primary_contact')
 
             # Synthesis can identify more than one external banker. Preserve
             # existing links and add supported contacts without deleting any.
             if analysis_json.get('metadata', {}).get('field_synthesis_key'):
                 from contacts.models import Contact
+                from contacts.services.external_directory import (
+                    is_valid_external_contact,
+                    sanitize_contact_email,
+                )
                 from .contact_linking import sync_deal_contact_links
                 prior_ids = list(deal.additional_contacts.values_list('id', flat=True))
                 for item in source_relationships.get('additional_contacts') or []:
                     if not isinstance(item, dict) or not (item.get('name') or item.get('email')):
                         continue
-                    email = str(item.get('email') or '').strip()
-                    if email.lower().endswith(('@india-alt.com', '@india-alternatives.com')):
+                    raw_email = item.get('email')
+                    email = sanitize_contact_email(raw_email)
+                    item_name = str(item.get('name') or '').strip() or None
+                    if not is_valid_external_contact(name=item_name, email=raw_email):
                         continue
                     contact = Contact.objects.filter(email__iexact=email).first() if email else None
-                    if contact is None and item.get('name'):
-                        contact = Contact.objects.filter(name__iexact=item['name'], bank=deal.bank).first()
+                    if contact is None and item_name:
+                        contact = Contact.objects.filter(name__iexact=item_name, bank=deal.bank).first()
                     if contact is None:
-                        contact = Contact.objects.create(name=item.get('name') or email, email=email or None,
+                        contact = Contact.objects.create(name=item_name or email, email=email,
                             bank=deal.bank, designation=item.get('designation'), linkedin_url=item.get('linkedin_url'),
                             phone=item.get('phone'), location=item.get('location'))
                     if contact.id != deal.primary_contact_id:
@@ -421,6 +433,15 @@ class DealCreationService:
             bank = Bank.objects.create(name=firm_name, website_domain=firm_domain)
 
         if banker_name:
+            from contacts.services.external_directory import (
+                is_valid_external_contact,
+                sanitize_contact_email,
+            )
+            raw_banker_email = banker_email
+            banker_email = sanitize_contact_email(raw_banker_email)
+            if not is_valid_external_contact(name=banker_name, email=raw_banker_email):
+                return
+
             contact = None
             if banker_email:
                 contact = Contact.objects.filter(email__iexact=banker_email).first()

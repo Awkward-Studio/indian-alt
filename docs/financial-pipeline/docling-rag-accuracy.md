@@ -15,7 +15,7 @@ This revision supersedes the earlier pilot status, retrieval sequence and effort
 - Nine local queries over 147 chunks from three companies found the right company first across the tested ranking variants. These were company checks. Exact cell retrieval, complete multi-source evidence and neural reranking remain unproven.
 - Focused rerun on 19 December yielded 168 of 176 Django tests, 23 of 23 processor tests and 33 of 33 frontend tests passing. The eight Django failures were in UniversalChatServiceTests. The earlier full run hit deals migration 0020 and a missing current_phase column. This is a code review and targeted replay, with no end-to-end large model score or fresh production index audit.
 
-The private workbooks in Task 05 audit are Complex OneDrive extraction comparison.xlsx and Docling OneDrive page review.xlsx. Their samples overlap. Keep deal content and expected answers in restricted storage. Store only redacted fixtures in source control.
+The private workbooks in audits/Task 05 audit are Complex OneDrive extraction comparison.xlsx and Docling OneDrive page review.xlsx. Their samples overlap. Keep deal content and expected answers in restricted storage. Store only redacted fixtures in source control.
 
 ## Stage 0 · Establish the baseline and reproduce losses
 

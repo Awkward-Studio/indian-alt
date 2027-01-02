@@ -637,6 +637,12 @@ class VentureIntelligenceSimilarCompanySerializer(serializers.ModelSerializer):
 
 
 class VentureIntelligenceCompanyProfileSerializer(serializers.ModelSerializer):
+    company_type = serializers.SerializerMethodField()
+
+    def get_company_type(self, obj):
+        from .services.venture_intelligence import classify_company
+        return classify_company(obj.name, obj.listing_status, obj.cin, ticker=obj.ticker, screener_url=obj.screener_url)
+
     financial_statements = VentureIntelligenceFinancialStatementSerializer(many=True, read_only=True)
     executives = VentureIntelligenceExecutiveSerializer(many=True, read_only=True)
     pe_investments = VentureIntelligencePEInvestmentSerializer(many=True, read_only=True)

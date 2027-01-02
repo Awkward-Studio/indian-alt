@@ -13,12 +13,14 @@ from decouple import config
 
 from contacts.services.directory_store import Store
 
+from ..directory_browser import render, shell
 from ..directory_web import public_url, rank, read_resource
 from .evidence import (
     Source,
     clean,
     contains,
     domain,
+    extract_published_date,
     full_html_text,
     html_evidence,
     norm,
@@ -165,16 +167,33 @@ class Ledger(Store):
         return hits
 
 
+def blocked_body(body):
+    return bool(re.search(
+        rb"(?i)<(?:title|h1)[^>]*>\s*(?:request rejected|access denied|request blocked|captcha|just a moment(?:\.{3})?)\s*<|the requested url was rejected",
+        body[:8192],
+    ))
+
+
 class Case:
-    def __init__(self, c, ledger, teams, limit=10):
+    def __init__(self, c, ledger, teams, limit=10, *, cold_start=False):
         if not re.fullmatch(r"[\w .’'-]{3,100}", c["name"]) or not norm(c["name"]):
             raise ValueError("Invalid subject name")
         self.c, self.ledger, self.limit = c, ledger, limit
         self.sources = []
         self.full_pages = {}
+        self.hit_ages = {}
+        self.published_dates = {}
+        self.refresh_pages = False
+        self.browser_reads = 0
+        self.browser_limit = 0  # enabled explicitly by the Pi bridge
+        self.reserve_browser = None
         self.routes = {}
         self.opened = set()
         self.trace = []
+        self.cold_start = cold_start
+        if cold_start:
+            self.queries, self.pages, self.used = {}, {}, set()
+            return
         self.queries, self.pages = history(ledger.root, c["id"])
         self.used = {key(q) for q in self.queries}
         for url, (stamp, payload) in teams.items():
@@ -215,6 +234,9 @@ class Case:
             if not usable(u):
                 continue
             text = clean(h.get("title", "") + " " + (h.get("description") or ""))
+            age = h.get("page_age") or h.get("age")
+            if age and u not in self.hit_ages:
+                self.hit_ages[u] = str(age)[:40]
             named = contains(text, self.c["name"])
             related = contains(text, self.c["firm"]) or owns(u, self.c["firm"])
             if (
@@ -229,29 +251,77 @@ class Case:
     def open(self, url):
         if url not in self.routes or url in self.opened:
             raise ValueError("Invalid page selection")
+        cached = (not self.refresh_pages) and (url in self.pages)
+        if not cached and (not self.ledger.live or self.limit <= 0):
+            raise RuntimeError("Page allowance exhausted")
         self.routes.pop(url)
         self.opened.add(url)
-        pdf = url.lower().endswith(".pdf")
-        if url in self.pages:
+        pdf = urlsplit(url).path.lower().endswith(".pdf")
+        browser = None
+        if cached:
             stamp, state, payload = self.pages[url]
             body = zlib.decompress(payload) if state == "ok" else b""
         else:
-            if not self.ledger.live or self.limit <= 0:
-                raise RuntimeError("Page allowance exhausted")
             self.limit -= 1
-            state, body = self.ledger.page(
-                url,
-                lambda link: read_resource(link, pdf=pdf),
-                kind="pdf" if pdf else "page",
-            )
-            stamp = self.ledger.page_stamps.get(url, time.time())
+
+            def fetch(link):
+                nonlocal browser
+                status, data = read_resource(link, pdf=pdf)
+                if status in ("401", "403") or (status == "ok" and not pdf and blocked_body(data)):
+                    self.ledger.pause("blocked:" + urlsplit(link).hostname.removeprefix("www."), 3600)
+                    return "access_blocked", b""
+                if (status == "ok" and not pdf and self.browser_reads < self.browser_limit
+                        and shell(link, data)):
+                    self.browser_reads += 1
+                    if self.reserve_browser:
+                        self.reserve_browser()
+                    if status == "ok":
+                        self.ledger.put("raw_shell", link, "ok", data)
+                    browser, rendered = render(link, data if status == "ok" else b"")
+                    if browser == "rendered":
+                        if blocked_body(rendered):
+                            self.ledger.pause("blocked:" + urlsplit(link).hostname.removeprefix("www."), 3600)
+                            return "access_blocked", b""
+                        self.ledger.put("rendered", link, "ok", rendered)
+                        return "ok", rendered
+                return status, data
+
+            if self.refresh_pages:
+                if self.ledger.delay("blocked:" + urlsplit(url).hostname.removeprefix("www.")):
+                    state, body = "cooldown", b""
+                else:
+                    state, body = fetch(url)
+                stamp = time.time()
+                if state not in ("ok", "access_blocked", "cooldown", "429") and url in self.pages and self.pages[url][1] == "ok":
+                    stamp, state, payload = self.pages[url]
+                    body = zlib.decompress(payload)
+                    cached = True
+                else:
+                    if state == "ok":
+                        self.ledger.put("pdf" if pdf else "page", url, state, body)
+                        self.pages[url] = (stamp, state, zlib.compress(body))
+                    elif url not in self.pages or state == "access_blocked":
+                        self.ledger.put("pdf" if pdf else "page", url, state, body)
+            else:
+                state, body = self.ledger.page(
+                    url, fetch,
+                    kind="pdf" if pdf else "page",
+                )
+                stamp = self.ledger.page_stamps.get(url, time.time())
+                snapshot = self.ledger.get("pdf" if pdf else "page", url, 7*DAY)
+                if snapshot and snapshot[1] == state:
+                    stamp = snapshot[0]
+                    self.pages[url] = (stamp, state, zlib.compress(snapshot[2]))
             with self.ledger.db:
                 self.ledger.db.execute(
                     "INSERT OR REPLACE INTO steps VALUES(?,'read',?,?,?)",
                     (self.c["id"], url, stamp, json.dumps({"state": state})),
                 )
+        if state in ("401", "403", "access_blocked") or (state == "ok" and not pdf and blocked_body(body)):
+            state = "access_blocked"
+            self.pages.pop(url, None)
         self.trace.append(
-            {"action": "read", "url": url, "result": state, "cached": url in self.pages}
+            {"action": "read", "url": url, "result": state, "cached": cached, "browser": browser}
         )
         if state != "ok":
             return
@@ -268,12 +338,16 @@ class Case:
                 }
         else:
             text, links = html_evidence(body, url, self.c["name"])
+            pub = extract_published_date(body)
+            if pub:
+                self.published_dates[url] = pub
             full = full_html_text(body)
             if full:
                 self.full_pages[url] = {
                     "url": url,
                     "kind": "page",
                     "timestamp": stamp,
+                    **({"published_at": pub} if pub else {}),
                     "text": full,
                 }
             if text:
@@ -304,6 +378,8 @@ class Case:
             raise ValueError("Outside professional scope")
         if not contains(text, self.c["name"]):
             text = '"' + self.c["name"] + '" ' + text
+        if len(text) > 150:
+            raise ValueError("Query too long after adding the full name")
         if not key(text) or key(text) in self.used:
             raise ValueError("Already tried")
         return text

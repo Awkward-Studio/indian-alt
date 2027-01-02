@@ -84,3 +84,5 @@ using its profile. T4 retains its existing power-control configuration.
 Leaving `AI_INFERENCE_TARGET` blank retains the original unprefixed environment
 configuration. Unknown targets and incomplete profiles fail startup rather than
 silently sending requests to another VM.
+
+See [Mac Studio migration](mac-studio.md) for the optional `mac` profile and pilot requirements.

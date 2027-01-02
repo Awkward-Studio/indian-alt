@@ -4,7 +4,7 @@ from pathlib import PurePath
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
-from django.db import transaction
+from django.db import connection, transaction
 from django.http import FileResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -186,6 +186,16 @@ class EmailIngestionActions:
                             'The VM has not produced a deal name and initial fields. Run the first stage again.'
                         )
                     title = deal.title if deal else vm_title
+                    if not deal and isinstance(initialization, dict) and (initialization.get('metadata') or {}).get('name_only'):
+                        # Serialize separate forwards for a bare legal name.
+                        # Keep the choice of existing deal with the reviewer.
+                        with connection.cursor() as cursor:
+                            cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                                           [f"email-name-only:{title.casefold()}"])
+                        if Deal.objects.filter(title__iexact=title).exists():
+                            return Response({
+                                'error': 'A deal with this legal name already exists. Review the match and select the existing deal.',
+                            }, status=409)
                     if not deal:
                         deal = Deal.objects.create(
                             title=title,

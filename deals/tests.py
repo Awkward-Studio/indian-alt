@@ -531,7 +531,7 @@ class GroundedCompetitorWebResearchTests(TestCase):
         call_command("seed_ai_prompts", verbosity=0)
 
     @patch("deals.services.screener.ScreenerCompanyService.search_company")
-    def test_two_searches_extract_and_classify_grounded_competitors(self, mock_screener_search):
+    def test_three_searches_extract_and_classify_grounded_competitors(self, mock_screener_search):
         search_service = SearXNGProviderService()
         evidence_results = [{
             "title": "Quick commerce competitors and ownership",
@@ -572,7 +572,7 @@ class GroundedCompetitorWebResearchTests(TestCase):
             competitor_response,
             competitor_response,
         ]
-        mock_screener_search.side_effect = lambda name: (
+        mock_screener_search.side_effect = lambda name, **kwargs: (
             {
                 "company_name": "Shadowfax Technologies Ltd",
                 "ticker": "SHADOWFAX",
@@ -594,7 +594,7 @@ class GroundedCompetitorWebResearchTests(TestCase):
             },
         )
 
-        self.assertEqual(search_service.search_results.call_count, 2)
+        self.assertEqual(search_service.search_results.call_count, 3)
         search_queries = [call.args[0] for call in search_service.search_results.call_args_list]
         self.assertIn("India listed quick commerce logistics peers NSE BSE", search_queries)
         self.assertIn('"Zepto" private quick commerce competitors India', search_queries)
@@ -605,11 +605,11 @@ class GroundedCompetitorWebResearchTests(TestCase):
             llm_service.execute_standard.call_args.args[0]["response_format"]["type"],
             "json_schema",
         )
-        self.assertEqual([item["name"] for item in result["competitors"]], ["Shadowfax", "Blinkit"])
+        self.assertEqual([item["name"] for item in result["competitors"]], ["Shadowfax Technologies Ltd", "Blinkit"])
         self.assertEqual(result["competitors"][0]["company_type"], "listed_public")
         self.assertEqual(result["competitors"][0]["evidence_urls"], ["https://example.com/quick-commerce"])
         self.assertEqual(result["competitors"][1]["company_type"], "private")
-        self.assertEqual(result["diagnostics"]["search_requests"], 2)
+        self.assertEqual(result["diagnostics"]["search_requests"], 3)
         self.assertEqual(result["diagnostics"]["discovered_candidates"], 2)
         self.assertEqual(result["diagnostics"]["query_plan"]["source"], "vm")
         tracked_stages = list(
@@ -657,7 +657,7 @@ class GroundedCompetitorWebResearchTests(TestCase):
         service._enrich_evidence = MagicMock(side_effect=lambda **kwargs: kwargs["results"])
         result = service.research(company_name="Zepto")
 
-        self.assertEqual(search_service.search_results.call_count, 2)
+        self.assertEqual(search_service.search_results.call_count, 5)
         self.assertEqual(llm_service.execute_standard.call_count, 3)
         self.assertEqual([item["name"] for item in result["competitors"]], ["Blinkit", "Dunzo"])
         self.assertTrue(all(item["company_type"] == "unknown" for item in result["competitors"]))
@@ -718,7 +718,7 @@ class GroundedCompetitorWebResearchTests(TestCase):
         self.assertIn("brewpub", queries["private"])
 
     @patch("deals.services.screener.ScreenerCompanyService.search_company", return_value={})
-    def test_private_route_without_screener_match_is_retained_as_unlisted(self, _mock_search):
+    def test_private_route_without_evidence_remains_unknown(self, _mock_search):
         confirmed = CompetitorWebResearchService._confirm_screener_listings([{
             "name": "Private Beauty Brand",
             "company_type": "unknown",
@@ -726,9 +726,8 @@ class GroundedCompetitorWebResearchTests(TestCase):
             "discovery_route": "private",
         }])
 
-        self.assertEqual(confirmed[0]["company_type"], "private")
-        self.assertIn("private/unlisted", confirmed[0]["classification_source"])
-        _mock_search.assert_not_called()
+        self.assertEqual(confirmed[0]["company_type"], "unknown")
+        _mock_search.assert_called_once()
 
     @patch(
         "deals.services.screener.ScreenerCompanyService.search_company",
@@ -919,6 +918,7 @@ class ScreenerUrlResolutionTests(SimpleTestCase):
         service.fetch_screener_direct_snapshot = MagicMock(return_value={
             "is_listed": True,
             "company_name": "Peer Ltd",
+            "ticker": "PEER",
         })
         service.resolve_screener_url = MagicMock()
 
@@ -941,6 +941,7 @@ class ScreenerUrlResolutionTests(SimpleTestCase):
         service.fetch_screener_direct_snapshot = MagicMock(return_value={
             "is_listed": True,
             "company_name": "Peer Ltd",
+            "ticker": "PEER",
         })
         service.resolve_screener_url = MagicMock()
 
@@ -962,9 +963,9 @@ class ScreenerUrlResolutionTests(SimpleTestCase):
             "screener_url": "https://www.screener.in/company/RESOLVED/",
         })
 
-        result = service.fetch_public_company_snapshot("Peer", ticker="PEER", exchange="NSE")
+        with self.assertRaisesRegex(ValueError, "ticker"):
+            service.fetch_public_company_snapshot("Peer", ticker="PEER", exchange="NSE")
 
-        self.assertTrue(result["is_listed"])
         service.resolve_screener_url.assert_called_once_with("Peer", ticker="PEER", exchange="NSE")
         self.assertEqual(service.fetch_screener_direct_snapshot.call_count, 2)
         service.fetch_screener_direct_snapshot.assert_any_call(ticker="PEER")
@@ -1371,7 +1372,7 @@ class CompetitorSearchPipelineTests(TestCase):
         self.assertEqual(profile.company_type, "listed_public")
         self.assertEqual(profile.market_cap, "1111.25")
         pl = profile.financial_statements.get(statement_type="profit_loss", fy="FY24")
-        self.assertEqual(pl.fin_type, "Consolidated")
+        self.assertEqual(pl.fin_type, "Standalone")
         self.assertEqual(pl.data["revenue"], 500.0)
         self.assertEqual(pl.data["ebitda"], 80.0)
         self.assertEqual(pl.data["pat"], 50.0)

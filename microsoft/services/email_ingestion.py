@@ -491,16 +491,21 @@ class EmailIngestionService:
                     else None
                 )
                 confirmed_match = dict(run.match) if run.match.get('status') == 'matched' else None
+                name_only = Decisions.initialize_name_only(
+                    run.email, parts, supplemental_text=decision_document_context,
+                )
                 routing = Decisions.route(
                     run.email,
                     parts,
                     Deal.objects.all(),
-                    use_ai=available,
+                    use_ai=available and not name_only,
                     supplemental_text=decision_document_context,
                 )
                 run.classification = confirmed_classification or routing['classification']
                 run.match = confirmed_match or routing['match']
-                if available and not run.match.get('deal_id') and not run.match.get('suggested_deal_id'):
+                if name_only and not run.match.get('deal_id') and not run.match.get('evidence'):
+                    run.match = {**run.match, 'status': 'needs_review', 'initialization': name_only}
+                elif available and not name_only and not run.match.get('deal_id') and not run.match.get('suggested_deal_id'):
                     try:
                         initialization = Decisions.initialize(
                             run.email,
@@ -517,10 +522,10 @@ class EmailIngestionService:
             run.stages['match'] = run.match['status']
             run.save(update_fields=['classification', 'match', 'stages', 'updated_at'])
             if stop_after_decision and run.stages.get('review') == 'pending':
-                run.status = 'needs_review' if available or run.match.get('candidates') else 'waiting_service'
+                run.status = 'needs_review' if available or run.match.get('candidates') or run.match.get('initialization') else 'waiting_service'
                 return cls.release(run)
             if run.match['status'] != 'matched':
-                run.status = 'needs_review' if available or run.match.get('candidates') else 'waiting_service'
+                run.status = 'needs_review' if available or run.match.get('candidates') or run.match.get('initialization') else 'waiting_service'
                 return cls.release(run)
             # A fresh automatic route is the review checkpoint. Stop here even
             # for an existing-deal match so the first request never processes

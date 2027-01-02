@@ -17,6 +17,8 @@ logger = logging.getLogger(__name__)
 class SearXNGProviderService:
     def __init__(self, *, audit_context: dict[str, Any] | None = None):
         self.base_url = getattr(settings, "SEARXNG_BASE_URL", "http://localhost:8081").rstrip("/")
+        self.fallback_url = getattr(settings, "SEARXNG_FALLBACK_URL", "").strip().rstrip("/")
+        self.fallback_engines = getattr(settings, "SEARXNG_FALLBACK_ENGINES", [])
         self.timeout = float(getattr(settings, "SEARXNG_TIMEOUT", 15) or 15)
         self.max_results = int(getattr(settings, "SEARXNG_MAX_RESULTS", 30) or 30)
         self.search_workers = int(getattr(settings, "SEARXNG_SEARCH_WORKERS", 4) or 4)
@@ -162,6 +164,7 @@ class SearXNGProviderService:
         engine_subset: list[str] | None = None,
         time_range: str | None = None,
         skip_intent_planning: bool = False,
+        outcome: dict[str, str] | None = None,
     ) -> list[dict[str, Any]]:
         """Search one query, optionally using a trusted pre-planned query.
 
@@ -182,6 +185,7 @@ class SearXNGProviderService:
                 aggregate_engines=aggregate_engines,
                 engine_subset=engine_subset,
                 time_range=time_range,
+                outcome=outcome,
                 audit_context={
                     **self.audit_context,
                     "search_context": context or {},
@@ -235,7 +239,10 @@ class SearXNGProviderService:
             audit_context=audit_context,
         )
         attempts: list[dict[str, Any]] = []
-        cache_key = self._cache_key(query, num_results, engine_order) + f":{time_range or 'all'}"
+        context = (audit_context or {}).get("search_context") or {}
+        scope = [context.get(field) for field in ("purpose", "sector", "industry", "company")]
+        scope_key = hashlib.sha256(json.dumps(scope, default=str).encode()).hexdigest()
+        cache_key = self._cache_key(query, num_results, engine_order) + f":{scope_key}:{time_range or 'all'}"
         if self.cache_ttl:
             try:
                 cached = cache.get(cache_key)
@@ -254,16 +261,23 @@ class SearXNGProviderService:
         if re.search(r"(?:^|\s)OR(?:\s|$)", query):
             # A constraint may belong to only one branch of a boolean query.
             sites, pdf_only = [], False
-        for engine in engine_order:
-            params = {"q": query, "format": "json", "language": self.language}
+        routes = [(self.base_url, engine) for engine in engine_order]
+        if self.fallback_url and self.fallback_url != self.base_url:
+            fallback_order = [",".join(self.fallback_engines)] if self.fallback_engines else engine_order
+            routes.extend((self.fallback_url, engine) for engine in fallback_order)
+        unavailable = set()
+        for endpoint, engine in routes:
+            if endpoint in unavailable:
+                continue
+            params = {"q": query, "format": "json", "language": self.language, "safesearch": 2}
             if time_range in {"day", "month", "year"}:
                 params["time_range"] = time_range
             if engine:
                 params["engines"] = engine
             try:
-                logger.info("Querying SearXNG at %s with engine %s for: %s", self.base_url, engine or "default", query)
+                logger.info("Querying SearXNG at %s with engine %s", urlparse(endpoint).hostname, engine or "default")
                 response = requests.get(
-                    f"{self.base_url}/search",
+                    f"{endpoint}/search",
                     params=params,
                     headers={
                         "X-Real-IP": "127.0.0.1",
@@ -273,16 +287,38 @@ class SearXNGProviderService:
                 )
                 response.raise_for_status()
                 payload = response.json() or {}
-                raw_results = payload.get("results") or []
-                if pdf_only:
-                    raw_results = [item for item in raw_results if self._is_pdf_result(item)]
-                if sites:
-                    raw_results = [item for item in raw_results if isinstance(item, dict)
-                                   and self._matches_sites(item.get("url"), sites)]
-                raw_results = raw_results[:max(0, num_results)]
+                candidates = payload.get("results")
+                if not isinstance(candidates, list):
+                    raise ValueError("Invalid SearXNG results")
+                usable = []
+                for item in candidates:
+                    if not isinstance(item, dict):
+                        continue
+                    url = str(item.get("url") or "").strip()
+                    try:
+                        parsed = urlparse(url)
+                        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+                            continue
+                        if sites and not self._matches_sites(url, sites):
+                            continue
+                        if pdf_only and not self._is_pdf_result(item):
+                            continue
+                        if self._is_low_value_navigation_result({**item, "query": query}):
+                            continue
+                    except ValueError:
+                        continue
+                    text = f"{item.get('title') or ''} {item.get('content') or ''}".strip()
+                    if re.search(r"\b(?:porn(?:ography|hub)?|xxx|xvideos|onlyfans)\b", text + " " + url, re.I):
+                        continue
+                    if text and self.matches_topic(context, text):
+                        usable.append(item)
+                raw_results = usable[:max(0, num_results)]
                 attempts.append({
+                    "endpoint": "primary" if endpoint == self.base_url else "fallback",
                     "engine": engine or "default",
                     "status_code": response.status_code,
+                    "received": len(candidates),
+                    "engine_errors": payload.get("unresponsive_engines") or [],
                     "result_count": len(raw_results),
                     "fallback_without_time_range": False,
                 })
@@ -297,10 +333,13 @@ class SearXNGProviderService:
                     f": {engine_errors}" if engine_errors else "",
                 )
             except Exception as exc:
+                if isinstance(exc, requests.RequestException):
+                    unavailable.add(endpoint)
                 had_error = True
                 attempts.append({
+                    "endpoint": "primary" if endpoint == self.base_url else "fallback",
                     "engine": engine or "default",
-                    "error": str(exc)[:500],
+                    "error": type(exc).__name__,
                     "fallback_without_time_range": False,
                 })
                 logger.warning("SearXNG engine %s failed for %r: %s", engine or "default", query, exc)
@@ -347,6 +386,33 @@ class SearXNGProviderService:
         return results
 
     @staticmethod
+    def matches_topic(context, text):
+        purpose = str(context.get("purpose") or "").casefold()
+        if purpose != "industry reports" and "competitor" not in purpose:
+            return True
+
+        def tokens(value):
+            return {word.removesuffix("s") if len(word) > 4 else word
+                    for word in re.findall(r"[a-z0-9]+", str(value or "").casefold())
+                    if word not in {"and", "the", "india", "indian", "services", "company",
+                                    "private", "limited", "ltd", "pvt", "industry", "sector"}}
+
+        words = tokens(text)
+        if not re.search(r"\bIT\b", text):
+            words.discard("it")
+        topics = [tokens(context.get(field)) for field in ("sector", "industry")]
+        topics = [topic for topic in topics if topic]
+        if "competitor" in purpose and topics:
+            topics = topics[:1]
+        if not topics or any(len(words & topic) >= min(len(topic), 2) for topic in topics):
+            return True
+        company = tokens(context.get("company"))
+        if purpose == "industry reports":
+            return bool(company and company <= words and words & {"annual", "filing", "equity", "brokerage"})
+        return bool(company and company <= words
+                    and words & {"peer", "competitor", "competition", "alternative", "rival", "compete", "competes"})
+
+    @staticmethod
     def _is_pdf_result(item):
         if not isinstance(item, dict):
             return False
@@ -375,12 +441,14 @@ class SearXNGProviderService:
     def _cache_key(self, query: str, num_results: int, engine_order: list[str | None]) -> str:
         material = "|".join([
             self.base_url,
+            self.fallback_url,
+            ",".join(self.fallback_engines),
             self.language,
             str(num_results),
             ",".join(str(engine or "default") for engine in engine_order),
             query.casefold(),
         ])
-        return f"searxng:search:v2:{hashlib.sha256(material.encode('utf-8')).hexdigest()}"
+        return f"searxng:search:v3:{hashlib.sha256(material.encode('utf-8')).hexdigest()}"
 
     @staticmethod
     def sanitize_query(value: Any, *, max_length: int = 320) -> str:

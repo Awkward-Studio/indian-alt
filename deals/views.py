@@ -2039,7 +2039,7 @@ class DealViewSet(ErrorHandlingMixin, viewsets.ModelViewSet):
             return Response({'error':'Financial sources changed. Refresh before reviewing.'},status=409)
         fact = FinancialFact.objects.filter(pk=request.data.get('fact_id'),run__deal=deal).select_related('run').first()
         versions = {run['document_id']:run['source_hash'] for run in current.payload['runs']}
-        if not fact or versions.get(str(fact.run.document_id)) != fact.run.source_hash:
+        if not fact or fact.run.contract != current.payload['contract'] or versions.get(str(fact.run.document_id)) != fact.run.source_hash:
             return Response({'error':'Fact is not in this source version.'},status=404)
         reason = request.data.get('reason')
         mapping = request.data.get('mapping')
@@ -2086,7 +2086,7 @@ class DealViewSet(ErrorHandlingMixin, viewsets.ModelViewSet):
         sources = Q(pk__in=[])
         for source in record.payload['runs']:
             sources |= Q(run__document_id=source['document_id'], run__source_hash=source['source_hash'])
-        facts = FinancialFact.objects.filter(sources, run__deal=deal).order_by('id')
+        facts = FinancialFact.objects.filter(sources, run__deal=deal, run__contract=record.payload['contract']).order_by('id')
         class FactPagination(PageNumberPagination):
             page_size = 100
             page_size_query_param = 'page_size'

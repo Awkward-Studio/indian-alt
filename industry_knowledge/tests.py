@@ -141,6 +141,23 @@ class IndustryViewSetTests(TestCase):
         self.assertEqual(fintech["parent_name"], "Financial Services")
         self.assertEqual(fintech["classification_status"], "AUTO_CHECKED")
 
+    def test_sector_membership_respects_parent_and_counts_each_deal_once(self):
+        Deal.objects.create(title="Mapped", industry="Financial Services", sector="Fintech")
+        Deal.objects.create(title="Unrelated", industry="Consumer", sector="Fintech")
+        base = "/api/industry-knowledge/industries/"
+        for _ in range(2):
+            items = {item["name"]: item for item in self.client.get(base).data}
+            for name in ("Financial Services", "Fintech"):
+                item = items[name]
+                self.assertEqual(item["deals_count"], 3)
+                detail = self.client.get(f"{base}{item['id']}/").data
+                self.assertEqual(detail["deals_count"], 3)
+                self.assertCountEqual([d["title"] for d in detail["deals"]],
+                                      ["Mapped", "Fintech App", "PayTech Solutions"])
+                if name == "Financial Services":
+                    child = next(c for c in detail["sub_industries"] if c["name"] == "Fintech")
+                    self.assertEqual(child["deals_count"], 3)
+
     def test_list_consolidates_formatting_duplicates(self):
         Deal.objects.create(title="Spacing variant", industry="Fin tech", deal_status="New")
         response = self.client.get("/api/industry-knowledge/industries/")

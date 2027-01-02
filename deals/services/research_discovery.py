@@ -173,6 +173,9 @@ class ResearchDiscoveryService:
             industry=industry,
             cin=cin,
         )
+        # Include publisher landing pages when PDF-only search misses a report.
+        if sector or industry:
+            queries.append(f'"{sector or industry}" India market size research report')
         template_context = {
             "company": title, "sector": sector, "industry": industry,
             "cin": cin, "market": " ".join(value for value in (sector, industry) if value).strip(),
@@ -285,7 +288,10 @@ class ResearchDiscoveryService:
             else 0
         )
         provider_score = min(max(self._safe_float(recommendation.get("search_score")), 0), 5) / 5
-        relevance = min(1, (overlap * 0.8) + (provider_score * 0.2))
+        topic = self._context_tokens(sector or industry or company_name)
+        title_matches = topic & self._context_tokens(recommendation.get("title", ""))
+        title_overlap = len(title_matches) / len(topic) if topic else 0
+        relevance = 0.5 * overlap + 0.35 * title_overlap + 0.15 * provider_score
 
         domain = str(recommendation.get("publisher_domain") or "")
         credible_suffix = domain.endswith((".gov.in", ".nic.in", ".org", ".edu"))
@@ -326,6 +332,7 @@ class ResearchDiscoveryService:
                 "freshness": 0.15,
                 "accessibility": 0.15,
             },
+            "matched_title_tokens": sorted(title_matches),
             "matched_context_tokens": sorted(
                 context_tokens.intersection(result_tokens)
             ),
@@ -568,6 +575,8 @@ class ResearchDiscoveryService:
     @staticmethod
     def publisher_name(domain: str) -> str:
         host = domain.removeprefix("www.")
+        if host.partition(".")[0] in {"pdf", "static", "cdn", "media", "assets", "files", "docs"}:
+            return host
         label = host.split(".", 1)[0].replace("-", " ").strip()
         return label.title() if label else "Unknown publisher"
 

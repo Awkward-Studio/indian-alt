@@ -1,4 +1,4 @@
-"""Build the proposed client mapping. Run from indian-alt with the original workbooks alongside it."""
+"""Build the proposed client mapping. Run from indian-alt with the source workbooks in ../data/mappings."""
 from collections import Counter, defaultdict
 from pathlib import Path
 import re
@@ -15,7 +15,7 @@ def key(name):
 
 
 def source(file, sheet):
-    return list(load_workbook(root / file, read_only=True, data_only=True)[sheet].values)[1:]
+    return list(load_workbook(root / "data/mappings" / file, read_only=True, data_only=True)[sheet].values)[1:]
 
 
 def resolve(row, choices):
@@ -99,7 +99,7 @@ def build():
                 elif c.row % 2 == 0:
                     c.fill = PatternFill("solid",fgColor="EFF6F6")
     deals.auto_filter.ref = deals.dimensions
-    output = root / "Industry mapping - Consumer and Agriculture.xlsx"
+    output = root / "data/mappings" / "Industry mapping - Consumer and Agriculture.xlsx"
     book.save(output)
     assert [r[7] for r in source(output.name, "Deals")] == ids
     print(len(ids), after, review)

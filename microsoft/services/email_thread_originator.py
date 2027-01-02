@@ -22,7 +22,12 @@ class EmailThreadOriginator:
 class EmailThreadOriginatorResolver:
     """Find the original external sender, including forwarded-message headers."""
 
-    INTERNAL_DOMAINS = {"india-alt.com", "india-alternatives.com"}
+    INTERNAL_DOMAINS = {
+        "india-alt.com",
+        "india-alt.in",
+        "india-alternatives.com",
+        "indiaalternatives.com",
+    }
     EMAIL_PATTERN = re.compile(r"[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}", re.IGNORECASE)
     FORWARDED_FROM_PATTERN = re.compile(
         r"(?ims)^\s*From:\s*(?P<value>.+?)(?=^\s*(?:Sent|Date|To|Cc|Subject):|\Z)"

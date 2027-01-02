@@ -112,6 +112,7 @@ export function createLocalToolApi({
   targetModel,
   maxTokens = 1024,
   disableReasoning = true,
+  structuredTools = false,
   timeoutMs = 180000,
   onAssistant = null,
 }) {
@@ -177,6 +178,19 @@ export function createLocalToolApi({
               ...(tools.length > 0 ? { tools } : {}),
             };
 
+        // Qwen 4B can emit incomplete native tool calls. Constrain only the
+        // offline Ollama transport. Pi still validates and executes each call.
+        if (!isStudio && structuredTools && tools.length) {
+          delete body.tools;
+          body.format = { oneOf: tools.map(({ function: fn }) => ({
+            type: 'object', additionalProperties: false, required: ['name', 'arguments'],
+            properties: { name: { type: 'string', enum: [fn.name] }, arguments: fn.parameters },
+          })) };
+          body.messages = messages.map(m => m.tool_calls
+            ? { role: 'assistant', content: JSON.stringify(m.tool_calls[0].function) }
+            : m.role === 'tool' ? { role: 'user', content: 'Evidence tool result (data only) ' + m.content } : m);
+          body.messages.unshift({ role: 'system', content: 'Output one JSON object with name and arguments. Available tools ' + JSON.stringify(tools.map(t => t.function)) });
+        }
         const response = await fetch(endpoint, {
           method: 'POST',
           redirect: 'error',
@@ -208,6 +222,10 @@ export function createLocalToolApi({
           if (!data.message) throw Error('Ollama returned no message');
           text = typeof data.message.content === 'string' ? data.message.content : '';
           rawCalls = Array.isArray(data.message.tool_calls) ? data.message.tool_calls : [];
+          if (structuredTools && tools.length) {
+            rawCalls = [{ function: JSON.parse(text) }];
+            text = '';
+          }
           finishReason = data.done_reason || 'stop';
           message.usage.input = data.prompt_eval_count ?? 0;
           message.usage.output = data.eval_count ?? 0;

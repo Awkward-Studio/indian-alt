@@ -150,13 +150,18 @@ def resolve_contact(contact_payload, bank=None, dry_run=False):
         return None
 
     name = normalize_placeholder(contact_payload.get("name"))
-    email = normalize_placeholder(contact_payload.get("email"))
     designation = normalize_placeholder(contact_payload.get("designation"))
+    raw_email = contact_payload.get("email")
+    from contacts.services.external_directory import (
+        is_valid_external_contact,
+        sanitize_contact_email,
+    )
+    email = sanitize_contact_email(raw_email)
     linkedin_url = normalize_placeholder(contact_payload.get("linkedin_url"))
     phone = normalize_placeholder(contact_payload.get("phone"))
     location = normalize_placeholder(contact_payload.get("location"))
 
-    if not name and not email:
+    if not is_valid_external_contact(name=name, email=raw_email):
         return None
 
     contact = None

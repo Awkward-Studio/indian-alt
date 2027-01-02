@@ -15,6 +15,21 @@ from .evidence import Source, directed, grade, owns
 
 def observation(r):
     """Build a minimal contact review record from a single reproducible page."""
+    if r.get("schema_version")==2:
+        from .pi_session import _build_agent_meta, validated_report
+        if r["status"] not in ("review","corroborated") or not validated_report(r):
+            return None
+        if r.get("disagreement_type") == "employer_move" and r.get("employer"):
+            return None
+        c=r["contact"]
+        for sid in r["sources"]:
+            s=r["evidence"][sid-1]
+            if not s["url"].startswith("https://") or not s["timestamp"] or r["title"] not in s["text"][:1600]:
+                continue
+            return dict(contact_id=c["id"],name=c["name"],firm=c["firm"],field="designation",
+                        proposed=r["title"],source=s["url"],excerpt=s["text"][:1600],
+                        observed_at=datetime.fromtimestamp(s["timestamp"],UTC).isoformat(),agent_meta=_build_agent_meta(r))
+        return None
     if r["status"] == "corroborated":
         from .title_review import observation as corroborated
 

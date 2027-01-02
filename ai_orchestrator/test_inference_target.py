@@ -72,3 +72,16 @@ class InferenceTargetTests(SimpleTestCase):
     @override_settings(AI_INFERENCE_TARGET="h100", VLLM_TEXT_MODEL="h100-model")
     def test_personality_cannot_send_t4_model_to_h100(self):
         self.assertEqual(AIRuntimeService.get_text_model(SimpleNamespace(text_model_name="t4-model")), "h100-model")
+
+    def test_mac_routes_all_services_without_vm_or_legacy_embeddings(self):
+        env = {"AI_INFERENCE_TARGET": "mac", **self.profile("mac"),
+               "MAC_EMBEDDING_MODEL": "embed", "MAC_RERANKER_MODEL": "rank",
+               "INFERENCE_SSH_HOST": "old", "AI_VM_CONTROL_ENABLED": "true"}
+        with self.assertRaisesRegex(ValueError, "MAC_DOC_PROCESSOR_URL"):
+            apply_inference_target(environ=env)
+        env["MAC_DOC_PROCESSOR_URL"] = "https://mac/docproc"
+        apply_inference_target(environ=env)
+        self.assertEqual(env["VLLM_EMBEDDING_URL"], env["MAC_EMBEDDING_BASE_URL"])
+        self.assertEqual(env["DOC_PROCESSOR_URL"], "https://mac/docproc")
+        self.assertEqual(env["INFERENCE_SSH_HOST"], "")
+        self.assertEqual(env["AI_VM_CONTROL_ENABLED"], "false")

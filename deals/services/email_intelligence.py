@@ -104,14 +104,21 @@ class EmailIntelligenceService:
             # Resolve Contact (Banker)
             contact = None
             if banker_email or banker_name:
-                contact_query = Contact.objects.filter(email__iexact=banker_email) if banker_email else Contact.objects.filter(name__iexact=banker_name)
-                contact = contact_query.first()
-                if not contact:
-                    contact = Contact.objects.create(
-                        name=banker_name or banker_email,
-                        email=banker_email,
-                        bank=bank
-                    )
+                from contacts.services.external_directory import (
+                    is_valid_external_contact,
+                    sanitize_contact_email,
+                )
+                clean_email = sanitize_contact_email(banker_email)
+                clean_name = str(banker_name or "").strip() or None
+                if is_valid_external_contact(name=clean_name, email=banker_email):
+                    contact_query = Contact.objects.filter(email__iexact=clean_email) if clean_email else Contact.objects.filter(name__iexact=clean_name)
+                    contact = contact_query.first()
+                    if not contact:
+                        contact = Contact.objects.create(
+                            name=clean_name or clean_email,
+                            email=clean_email,
+                            bank=bank
+                        )
 
             # Resolve/Create Deal
             deal = Deal.objects.filter(title__iexact=company_name).first()

@@ -26,6 +26,13 @@ class EmailDecisionTests(TestCase):
         self.email.save()
         self.assertEqual(Decisions.match(self.email, 'hello', Deal.objects.none(), use_ai=False)['status'], 'needs_review')
 
+    def test_bare_legal_name_seeds_review_without_guessing_public_fields(self):
+        self.email.subject = "Fwd: Acme Components Private Limited"
+        seed = Decisions.initialize_name_only(self.email, [SimpleNamespace(text="Acme Components Private Limited")])
+        self.assertEqual(seed["deal_model_data"], {"title": "Acme Components Private Limited"})
+        self.assertIsNone(Decisions.initialize_name_only(self.email, [SimpleNamespace(text="Please wire the funds.")]))
+        self.assertIsNone(Decisions.initialize_name_only(self.email, [], supplemental_text="Attached deck"))
+
     def test_new_reply_with_quoted_meeting_keeps_segment_roles(self):
         source = {'body_text': 'Please update the financial model before Friday.\nFrom: a@example.test\nSent: Monday\nSummary\nMeeting held\nTranscript\nRevenue discussed'}
         parts = EmailContributionParser.parse(source, email_id=self.email.id)

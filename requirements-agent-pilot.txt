@@ -1,0 +1,4 @@
+# Optional, isolated local benchmark
+pydantic-ai-slim[openai]==2.38.0
+# Optional read-only Chromium fallback
+playwright==1.66.1
