@@ -148,6 +148,42 @@ class ReviewTests(TestCase):
         self.assertEqual(self.contact.education, "BSc")
         self.assertEqual(DirectoryProposal.objects.get().proposed, "MBA")
 
+    def test_accepting_linkedin_and_location_keeps_title_and_research_reviewable(self):
+        from .models import DirectoryResearchResult
+        from .directory_review import identity
+        run = DirectoryResearchResult.objects.create(contact=self.contact, identity=identity(self.contact),
+            run_id="same-contact", model="Gemma", observed_at=timezone.now(), findings={"education": ["MBA"]})
+        self.stage()
+        link = "https://www.linkedin.com/in/jane-doe"
+        self.stage(field="linkedin_url", proposed=link, excerpt=link, agent_meta={"preview_only": True})
+        self.stage(field="location", proposed="Mumbai", excerpt="Mumbai")
+        for field in ("location", "linkedin_url"):
+            item = DirectoryProposal.objects.get(field=field)
+            result = self.client.post(reverse("directory-review-decide", args=[item.pk]),
+                                      {"decision": "accept", "manual_review": True}, format="json")
+            self.assertEqual(result.status_code, 200, result.data)
+        fields = self.client.get(self.url, {"contact_id": self.contact.pk, "pane": "1"}).data
+        self.assertFalse(fields["results"][0]["stale"])
+        self.assertFalse(fields["suggestions"][0]["stale"])
+        self.assertFalse(self.client.get(reverse("directory-review-research")).data["results"][0]["stale"])
+        result = self.client.post(reverse("directory-review-decide", args=[run.pk]), {
+            "decision": "correct", "research_field": "education", "manual_review": True,
+            "expected_firm": "Firm", "expected_value": "", "correction": "BSc"}, format="json")
+        self.assertEqual(result.status_code, 200, result.data)
+        self.assertEqual(self.decide("accept").status_code, 200)
+        self.contact.refresh_from_db()
+        self.assertEqual(self.contact.designation, "Director")
+        self.assertEqual(self.contact.linkedin_url, link)
+        self.assertEqual(self.contact.location, "Mumbai")
+
+    def test_unreviewed_profile_change_still_blocks_title(self):
+        self.stage()
+        Contact.objects.filter(pk=self.contact.pk).update(linkedin_url="https://www.linkedin.com/in/other")
+        result = self.client.get(self.url).data["results"][0]
+        self.assertTrue(result["stale"])
+        self.assertIn("LinkedIn", result["stale_reason"])
+        self.assertEqual(self.decide("accept").status_code, 409)
+
     def test_changed(self):
         self.stage()
         Contact.objects.update(designation="New")

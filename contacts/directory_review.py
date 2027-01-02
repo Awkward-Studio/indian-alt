@@ -289,8 +289,34 @@ def scoped(user):
     return Proposal.objects.exclude(status=Proposal.Status.UNCHANGED).filter(contact__in=scoped_contacts(user))
 
 
+def identity_conflict(snapshot, contact, observed_at):
+    now = identity(contact)
+    if snapshot == now:
+        return ""
+    if snapshot.get("name") != now["name"]:
+        return "The contact name changed. Verify the person's identity before using this evidence."
+    if snapshot.get("bank") != now["bank"]:
+        return "The employer changed. Check whether this suggestion applies to the new firm."
+    # A reviewer can confirm LinkedIn while other fields from the same import
+    # are still pending. Only trust an audited transition, never an unrelated edit.
+    if (snapshot.keys() == now.keys() and Proposal.objects.filter(
+            contact_id=contact.pk, field="linkedin_url",
+            status__in=(Proposal.Status.ACCEPTED, Proposal.Status.CORRECTED),
+            reviewed_at__gte=observed_at, reviewer__isnull=False,
+            original=snapshot["profile"], saved=now["profile"]).exists()):
+        return ""
+    return "The LinkedIn profile changed outside this review. Verify the person's identity."
+
+
+def stale_reason(item, contact):
+    if item.original != current(contact, item.field):
+        return "This field has already changed. Compare the current value with the suggestion before dismissing it."
+    return identity_conflict(item.identity, contact, item.observed_at)
+
+
 def serialize(item):
     person = item.contact
+    conflict = stale_reason(item, person)
     return dict(id=item.pk, contact_id=person.pk, name=person.name, firm=current(person, "bank"),
                 designation=current(person, "designation"),
                 field=item.field, resolution=item.resolution, agent_meta=item.agent_meta or {}, original=item.original, proposed=item.proposed, saved=item.saved,
@@ -298,7 +324,7 @@ def serialize(item):
                 note=item.note, reviewed_at=item.reviewed_at,
                 reviewer=item.reviewer.get_username() if item.reviewer else "",
                 current=current(person, item.field),
-                stale=item.identity != identity(person) or item.original != current(person, item.field))
+                stale=bool(conflict), stale_reason=conflict)
 
 
 def evidence_key(resolution):
@@ -450,7 +476,7 @@ class DirectoryReviewViewSet(viewsets.ViewSet):
         return Response({"count": qs.count(), "results": [
             dict(id=row.pk, run_id=row.run_id, model=row.model, observed_at=row.observed_at,
                  contact_id=row.contact_id, name=row.contact.name, firm=current(row.contact, "bank"),
-                 designation=current(row.contact, "designation"), stale=row.identity != identity(row.contact),
+                 designation=current(row.contact, "designation"), stale=bool(identity_conflict(row.identity, row.contact, row.observed_at)),
                  findings=row.findings) for row in rows
         ]})
 
@@ -559,7 +585,6 @@ class DirectoryReviewViewSet(viewsets.ViewSet):
             return Response({"detail": "Field changed or already reviewed. Refresh the contact."}, status=409)
         item = research_proposal(row, field, value)
         item.agent_meta["research_observed_at"] = row.observed_at.isoformat()
-        item.observed_at = timezone.now()
         return self._apply(user, contact, item, data)
 
     def _apply(self, user, contact, item, data):
@@ -570,8 +595,9 @@ class DirectoryReviewViewSet(viewsets.ViewSet):
         if item.resolution and decision == "accept":
             raise ValidationError("Select a confirmed value or keep the current record.")
         if decision != "reject":
-            if item.identity != identity(contact) or item.original != current(contact, field):
-                return Response({"detail":"Contact changed. Reject this proposal and refresh the research."},status=409)
+            conflict = stale_reason(item, contact)
+            if conflict:
+                return Response({"detail": conflict}, status=409)
             if field == "designation" and decision == "accept":
                 validate_designation(item.agent_meta, item.proposed, current(contact, "bank"))
             if field == "bank":
@@ -626,6 +652,8 @@ class DirectoryReviewViewSet(viewsets.ViewSet):
             "reason": data.get("feedback_reason", ""),
         }}
         item.reviewed_at = timezone.now()
+        if item._state.adding:
+            item.observed_at = item.reviewed_at
         item.save()
         return Response({**serialize(item), "review_bucket": proposal_bucket(item)})
 
@@ -644,7 +672,7 @@ class DirectoryReviewViewSet(viewsets.ViewSet):
                 skipped += 1
                 continue
             contact = Contact.objects.select_for_update().get(pk=item.contact_id)
-            if item.identity != identity(contact) or item.original != current(contact, item.field):
+            if stale_reason(item, contact):
                 skipped += 1
                 errors.append({"id": str(pk), "reason": "Contact changed."})
                 continue
