@@ -223,6 +223,10 @@ FEEDBACK_REASONS = (
 
 
 class Decision(serializers.Serializer):
+    manual_review = serializers.BooleanField(default=False)
+    research_field = serializers.ChoiceField(choices=("bank", "designation", "education"), required=False)
+    expected_value = serializers.CharField(allow_blank=True, trim_whitespace=False, required=False)
+    expected_firm = serializers.CharField(allow_blank=True, trim_whitespace=False, required=False)
     decision = serializers.ChoiceField(choices=("accept", "reject", "correct", "approve_move"))
     correction = serializers.CharField(max_length=800, required=False, allow_blank=True)
     designation = serializers.CharField(max_length=800, required=False, allow_blank=True)
@@ -323,7 +327,7 @@ def stage(observations, user):
             counts["unmatched"] += 1
             continue
         field = data["field"]
-        previous = Proposal.objects.filter(contact=c, field=field)
+        previous = Proposal.objects.filter(contact=c, field=field).exclude(agent_meta__has_key="research_id")
         latest = previous.order_by("-observed_at").first()
         if latest and (latest.seen_through or latest.observed_at) >= data["observed_at"]:
             counts["skipped"] += 1
@@ -383,6 +387,49 @@ def stage(observations, user):
             continue
         counts["created"] += 1
     return counts
+
+
+def research_fields(row):
+    findings = row.findings
+    if findings.get("status") == "incomplete":
+        return {}
+    fields = {"designation": findings.get("title"), "bank": findings.get("employer"),
+              "education": "; ".join(findings.get("education") or [])}
+    return {field: value for field, value in fields.items()
+            if value and value.strip().casefold() not in ("unknown", "n/a", "not found", "none")
+            and value.strip().casefold() != current(row.contact, field).strip().casefold()}
+
+
+def research_proposal(row, field, value):
+    sources = row.findings.get("sources", [])
+    source = next((s for s in sources if value.casefold() in s["quote"].casefold()), {})
+    meta = dict(preview_only=True, model=row.model, research_id=str(row.pk),
+                proposed_employer=row.findings.get("employer") or "",
+                unresolved_questions=row.findings.get("flags", []),
+                corroborating_sources=[dict(url=s["url"], excerpt=s["quote"]) for s in sources if s != source])
+    return Proposal(contact=row.contact, field=field, original=current(row.contact, field),
+                    identity=row.identity, proposed=value, agent_meta=meta, observed_at=row.observed_at,
+                    source=source.get("url", ""), excerpt=source.get("quote", ""), status=Proposal.Status.PENDING)
+
+
+def research_suggestions(user, contact_id):
+    row = DirectoryResearchResult.objects.filter(
+        contact__in=scoped_contacts(user), contact_id=contact_id).select_related("contact__bank").first()
+    if not row:
+        return []
+    prior = Proposal.objects.filter(contact_id=contact_id).filter(
+        Q(status=Proposal.Status.PENDING) | Q(reviewed_at__gte=row.observed_at)
+        | Q(agent_meta__research_id=str(row.pk)))
+    reviewed = set()
+    fields = research_fields(row)
+    for proposal in prior:
+        meta = proposal.agent_meta
+        value = proposal.proposed or (meta.get("proposed_employer") if proposal.field == "bank"
+                                      else meta.get("proposed_title"))
+        if meta.get("research_id") == str(row.pk) or (value and value == fields.get(proposal.field)):
+            reviewed.add(proposal.field)
+    return [{**serialize(research_proposal(row, field, value)), "id": f"{row.pk}-{field}"}
+            for field, value in fields.items() if field not in reviewed]
 
 
 class DirectoryReviewViewSet(viewsets.ViewSet):
@@ -455,7 +502,11 @@ class DirectoryReviewViewSet(viewsets.ViewSet):
         else:
             total = selected.count()
             page_rows = list(selected.select_related("contact__bank", "reviewer")[start:start+40])
+        suggestions = []
+        if request.query_params.get("contact_id") and request.query_params.get("pane") == "1" and not history and not start:
+            suggestions = research_suggestions(request.user, contact_id)
         return Response(dict(
+            suggestions=suggestions,
             can_import=admin(request.user),
             pending=pending.count(),
             resolutions=pending.exclude(resolution={}).count(),
@@ -477,6 +528,8 @@ class DirectoryReviewViewSet(viewsets.ViewSet):
         serializer = Decision(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
+        if data.get("research_field"):
+            return self._review_research(request.user, pk, data)
         candidate = scoped(request.user).filter(pk=pk).first()
         if not candidate:
             return Response({"detail":"Proposal unavailable."}, status=404)
@@ -486,8 +539,32 @@ class DirectoryReviewViewSet(viewsets.ViewSet):
             raise PermissionDenied()
         if item.status != Proposal.Status.PENDING:
             return Response({"detail":"Already reviewed. Refresh the queue."}, status=409)
-        if item.agent_meta.get("preview_only"):
-            return Response({"detail": "Pilot evidence is read-only. Run the main model before review."}, status=409)
+        return self._apply(request.user, contact, item, data)
+
+    def _review_research(self, user, pk, data):
+        rows = DirectoryResearchResult.objects.filter(contact__in=scoped_contacts(user))
+        candidate = rows.filter(pk=pk).first()
+        if not candidate:
+            return Response({"detail": "Research unavailable."}, status=404)
+        contact = Contact.objects.select_for_update().get(pk=candidate.contact_id)
+        row = rows.filter(contact=contact).first()
+        field = data["research_field"]
+        if not row or row.pk != candidate.pk:
+            return Response({"detail": "Research changed. Refresh the contact."}, status=409)
+        row.contact = contact
+        value = research_fields(row).get(field)
+        if (not value or data.get("expected_value") != current(contact, field)
+                or data.get("expected_firm") != current(contact, "bank")
+                or Proposal.objects.filter(contact=contact, field=field, agent_meta__research_id=str(pk)).exists()):
+            return Response({"detail": "Field changed or already reviewed. Refresh the contact."}, status=409)
+        item = research_proposal(row, field, value)
+        item.agent_meta["research_observed_at"] = row.observed_at.isoformat()
+        item.observed_at = timezone.now()
+        return self._apply(user, contact, item, data)
+
+    def _apply(self, user, contact, item, data):
+        if item.agent_meta.get("preview_only") and not data["manual_review"]:
+            return Response({"detail": "Pilot evidence requires an individual review."}, status=409)
         decision = data["decision"]
         field = item.field
         if item.resolution and decision == "accept":
@@ -539,11 +616,12 @@ class DirectoryReviewViewSet(viewsets.ViewSet):
             item.saved = f"{current(contact, 'bank')} · {contact.designation}"
         else:
             item.saved = current(contact, field)
-        item.reviewer = request.user
+        item.reviewer = user
         item.note = data.get("note","")
         # This key is deliberately absent from AgentMeta, so imports cannot forge feedback.
         item.agent_meta = {**item.agent_meta, "reviewer_feedback": {
             "decision": decision,
+            **({"manual_review": True} if data["manual_review"] else {}),
             "field": field,
             "reason": data.get("feedback_reason", ""),
         }}

@@ -184,8 +184,7 @@ class ContactViewSet(ErrorHandlingMixin, viewsets.ModelViewSet):
                 needs_resolution=Exists(pending.exclude(resolution={})),
                 has_research=Exists(research),
                 has_preview=Exists(pending.filter(agent_meta__preview_only=True)),
-                needs_review=Exists(pending.filter(
-                    ~Q(agent_meta__has_key="preview_only") | Q(agent_meta__preview_only=False))),
+                needs_review=Exists(pending),
             )
             review = self.request.query_params.get("review")
             filters_by_queue = {

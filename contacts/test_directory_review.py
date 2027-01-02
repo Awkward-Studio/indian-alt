@@ -63,7 +63,7 @@ class ReviewTests(TestCase):
         url = reverse("contact-list")
         def listing(queue):
             return self.client.get(url, {"review": queue, "page_size": 10}).data
-        self.assertEqual(listing("actionable")["count"], 0)
+        self.assertEqual(listing("actionable")["count"], 1)
         self.assertEqual(listing("preview")["count"], 1)
         self.assertTrue(listing("preview")["results"][0]["has_preview"])
         self.stage(field="location", proposed="Mumbai", excerpt="Jane Doe, Mumbai")
@@ -71,6 +71,53 @@ class ReviewTests(TestCase):
         self.assertEqual(listing("any")["count"], 1)
         self.client.force_authenticate(User.objects.create_user("unassigned"))
         self.assertEqual(listing("any")["count"], 0)
+
+    def test_duplicate_research_does_not_reappear_after_rejection(self):
+        from .models import DirectoryResearchResult
+        from .directory_review import identity
+        DirectoryResearchResult.objects.create(contact=self.contact, identity=identity(self.contact),
+            run_id="duplicate", model="Gemma", observed_at=timezone.now(), findings={"title": "Director"})
+        self.stage(agent_meta={"preview_only": True})
+        params = {"pane": "1", "contact_id": self.contact.pk}
+        self.assertEqual(self.client.get(self.url, params).data["suggestions"], [])
+        self.assertEqual(self.decide("reject", manual_review=True).status_code, 200)
+        self.assertEqual(self.client.get(self.url, params).data["suggestions"], [])
+
+    def test_preview_manual_decision(self):
+        self.stage(agent_meta={"preview_only": True})
+        self.assertEqual(self.decide("correct", manual_review=True, correction="Partner").status_code, 200)
+        self.contact.refresh_from_db()
+        self.assertEqual(self.contact.designation, "Partner")
+        saved = DirectoryProposal.objects.get()
+        self.assertTrue(saved.agent_meta["reviewer_feedback"]["manual_review"])
+        self.assertEqual(saved.reviewer, self.admin)
+
+    def test_research_fields_are_scoped_and_decisions_are_individual(self):
+        from .models import DirectoryResearchResult
+        from .directory_review import identity
+        run = DirectoryResearchResult.objects.create(contact=self.contact, identity=identity(self.contact),
+            run_id="test", model="Gemma", observed_at=timezone.now(),
+            findings={"employer": "Firm", "title": "Partner", "education": ["MBA"]})
+        params = {"pane": "1", "contact_id": self.contact.pk}
+        endpoint = reverse("directory-review-decide", args=[run.pk])
+        data = dict(research_field="designation", decision="accept", expected_firm="Firm", expected_value="VP",
+                    manual_review=True)
+        self.client.force_authenticate(User.objects.create_user("outside"))
+        self.assertEqual(self.client.get(self.url, params).data["suggestions"], [])
+        self.assertEqual(self.client.post(endpoint, data).status_code, 404)
+        self.client.force_authenticate(self.admin)
+        self.assertEqual(len(self.client.get(self.url, params).data["suggestions"]), 2)
+        self.assertFalse(DirectoryProposal.objects.exists())
+        self.assertEqual(self.client.post(endpoint, {**data, "expected_value":"wrong"}).status_code, 409)
+        self.assertEqual(self.client.post(endpoint, data).status_code, 200)
+        self.assertEqual(self.client.post(endpoint, data).status_code, 409)
+        self.contact.refresh_from_db()
+        self.assertEqual(self.contact.designation, "Partner")
+        self.assertEqual(len(self.client.get(self.url, params).data["suggestions"]), 1)
+        self.assertEqual(self.client.post(endpoint, {**data, "research_field":"education",
+                         "decision":"reject", "expected_value":""}).status_code, 200)
+        self.assertEqual(self.client.get(self.url, params).data["suggestions"], [])
+        self.assertEqual(self.client.get(self.url, {"history":"1"}).data["count"], 2)
 
     def test_accept(self):
         self.assertEqual(self.stage()["created"], 1)
