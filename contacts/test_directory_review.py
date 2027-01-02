@@ -57,6 +57,21 @@ class ReviewTests(TestCase):
         self.assertEqual(self.client.get(self.url, {**params, "q": "Qwen"}).data["count"], 0)
         self.assertEqual(self.client.get(self.url, {"bucket": "conflict"}).data["count"], 1)
 
+    def test_contact_filters_before_pagination_and_permission_scope(self):
+        Contact.objects.bulk_create([Contact(name=f"Other {i}") for i in range(45)])
+        self.stage(agent_meta={"preview_only": True})
+        url = reverse("contact-list")
+        def listing(queue):
+            return self.client.get(url, {"review": queue, "page_size": 10}).data
+        self.assertEqual(listing("actionable")["count"], 0)
+        self.assertEqual(listing("preview")["count"], 1)
+        self.assertTrue(listing("preview")["results"][0]["has_preview"])
+        self.stage(field="location", proposed="Mumbai", excerpt="Jane Doe, Mumbai")
+        self.assertTrue(listing("actionable")["results"][0]["needs_review"])
+        self.assertEqual(listing("any")["count"], 1)
+        self.client.force_authenticate(User.objects.create_user("unassigned"))
+        self.assertEqual(listing("any")["count"], 0)
+
     def test_accept(self):
         self.assertEqual(self.stage()["created"], 1)
         self.assertEqual(self.stage()["skipped"], 1)
@@ -454,6 +469,10 @@ class ResearchTests(TestCase):
         self.assertNotIn("title", " ".join(result["findings"]["flags"]))
         self.assertFalse(result["stale"])
         self.assertEqual(client.post(url, {}).status_code, 405)
+        found = client.get(reverse("contact-list"), {"review": "research"}).data
+        self.assertEqual(found["count"], 1)
+        self.assertTrue(found["results"][0]["has_research"])
+        self.assertFalse(found["results"][0]["needs_review"])
         self.assertEqual(client.get(url, {"offset": -1}).status_code, 400)
 
     def test_incomplete_research(self):
@@ -461,3 +480,6 @@ class ResearchTests(TestCase):
         findings = summarize({"submitted": None})
         self.assertEqual(findings["status"], "incomplete")
         self.assertIn("No final submission", findings["flags"])
+        conflict = summarize({"contact": {"firm": "Old"}, "submitted": {
+            "current_employer": "New", "status": "confirmed"}})
+        self.assertIn("move or alias", " ".join(conflict["flags"]))

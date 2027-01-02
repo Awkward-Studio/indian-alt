@@ -37,6 +37,10 @@ def summarize(row):
         flags.append("The model returned findings without an assessment")
     if submitted and submitted.get("status") in ("move", "conflict"):
         flags.append("Verify current employment independently")
+    reported = words(str(submitted.get("current_employer") or ""))
+    recorded = words((row.get("contact") or {}).get("firm") or "")
+    if reported and recorded and reported != recorded and submitted.get("status") == "confirmed":
+        flags.append("The model marked a different firm name as confirmed. Check for a move or alias.")
     if checks.get("possible_namesake_flags"):
         flags.append("Possible namesake")
     if checks.get("same_entity_or_group_hint"):

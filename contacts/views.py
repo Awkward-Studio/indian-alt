@@ -8,14 +8,14 @@ from rest_framework.response import Response
 from rest_framework.decorators import action
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from django.db.models import Exists, OuterRef, Q
-from .directory_review import scoped as scoped_reviews
+from .directory_review import scoped as scoped_reviews, scoped_contacts
 from contacts.services.external_directory import external_contacts, internal_email
 from contacts.services.directory_deals import with_deal_activity
 from django_filters.rest_framework import DjangoFilterBackend
 from django_filters import FilterSet, CharFilter
 from drf_spectacular.utils import extend_schema_view, extend_schema
 from core.mixins import ErrorHandlingMixin
-from .models import Contact, ContactCardExtraction, WorkplaceVerificationSuggestion
+from .models import Contact, ContactCardExtraction, DirectoryResearchResult, WorkplaceVerificationSuggestion
 from contacts.services.banker_analytics import (
     bank_analytics_queryset,
     banker_analytics_queryset,
@@ -178,7 +178,25 @@ class ContactViewSet(ErrorHandlingMixin, viewsets.ModelViewSet):
         if self.action == 'list':
             visible = with_deal_activity(external_contacts().select_related("bank"), self.request.user)
             pending = scoped_reviews(self.request.user).filter(contact_id=OuterRef("pk"), status="PENDING")
-            return visible.annotate(needs_resolution=Exists(pending.exclude(resolution={})))
+            research = DirectoryResearchResult.objects.filter(
+                contact_id=OuterRef("pk"), contact__in=scoped_contacts(self.request.user))
+            visible = visible.annotate(
+                needs_resolution=Exists(pending.exclude(resolution={})),
+                has_research=Exists(research),
+                has_preview=Exists(pending.filter(agent_meta__preview_only=True)),
+                needs_review=Exists(pending.filter(
+                    ~Q(agent_meta__has_key="preview_only") | Q(agent_meta__preview_only=False))),
+            )
+            review = self.request.query_params.get("review")
+            filters_by_queue = {
+                "actionable": Q(needs_review=True),
+                "preview": Q(has_preview=True),
+                "research": Q(has_research=True),
+                "any": Q(needs_review=True) | Q(has_preview=True) | Q(has_research=True),
+            }
+            if review and review not in filters_by_queue:
+                raise ValidationError({"review": "Unknown review filter."})
+            return visible.filter(filters_by_queue[review]) if review else visible
         if self.action == "workplace_verification":
             return external_contacts().select_related("bank")
         return contacts

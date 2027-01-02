@@ -73,6 +73,9 @@ class ContactCardExtractionSerializer(serializers.ModelSerializer):
 
 class ContactListSerializer(serializers.ModelSerializer):
     needs_resolution = serializers.BooleanField(read_only=True)
+    has_research = serializers.BooleanField(read_only=True)
+    has_preview = serializers.BooleanField(read_only=True)
+    needs_review = serializers.BooleanField(read_only=True)
     bank_name = serializers.CharField(source='bank.name', read_only=True)
     deal_count = serializers.IntegerField(read_only=True)
     last_deal_date = serializers.DateField(read_only=True, allow_null=True)
@@ -84,7 +87,7 @@ class ContactListSerializer(serializers.ModelSerializer):
             'location', 'phone', 'sector_coverage', 'rank', 'created_at',
             'ranking', 'primary_coverage_person', 'secondary_coverage_person',
             'total_deals_legacy', 'pipeline', 'follow_ups', 'last_meeting_date',
-            'deal_count', 'last_deal_date', 'needs_resolution',
+            'deal_count', 'last_deal_date', 'needs_resolution', 'has_research', 'has_preview', 'needs_review',
         )
         read_only_fields = ('id', 'created_at')
 
