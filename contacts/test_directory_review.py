@@ -29,6 +29,21 @@ class ReviewTests(TestCase):
         return self.client.post(reverse("directory-review-decide", args=[pk]),
                                 dict(decision=decision, **extra), format="json")
 
+    def test_preview_stays_read_only_until_full_run(self):
+        self.stage(agent_meta={"preview_only": True, "review_bucket": "confirmed"})
+        item = DirectoryProposal.objects.get()
+        self.assertEqual(self.client.get(self.url).data["buckets"]["needs_check"], 1)
+        self.assertEqual(self.decide("accept").status_code, 409)
+        self.assertEqual(self.decide("reject").status_code, 409)
+        result = self.client.post(self.url+"bulk-accept/", {"ids": [str(item.pk)]}, format="json")
+        self.assertEqual(result.data["accepted"], 0)
+        self.contact.refresh_from_db()
+        self.assertEqual(self.contact.designation, "VP")
+        self.stage(observed_at=(timezone.now()+timezone.timedelta(seconds=1)).isoformat())
+        item.refresh_from_db()
+        self.assertEqual(item.status, "SUPERSEDED")
+        self.assertEqual(self.decide("accept").status_code, 200)
+
     def test_accept(self):
         self.assertEqual(self.stage()["created"], 1)
         self.assertEqual(self.stage()["skipped"], 1)

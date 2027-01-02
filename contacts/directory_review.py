@@ -125,6 +125,7 @@ class FieldAssessments(serializers.Serializer):
 
 
 class AgentMeta(serializers.Serializer):
+    preview_only = serializers.BooleanField(required=False)
     schema_version = serializers.IntegerField(min_value=1, max_value=2, required=False)
     assessment_version = serializers.CharField(max_length=120, required=False)
     completion_origin = serializers.CharField(max_length=64, required=False)
@@ -239,6 +240,8 @@ class BulkAccept(serializers.Serializer):
 def proposal_bucket(item):
     meta = item.agent_meta or {}
     explicit = meta.get("review_bucket")
+    if meta.get("preview_only"):
+        return "conflict" if explicit == "conflict" else "needs_check"
     if explicit in ("confirmed", "needs_check", "conflict"):
         return explicit
     vstatus = meta.get("verification_status", "")
@@ -327,6 +330,10 @@ def stage(observations, user):
         # Contact locks above serialize imports and review decisions.
         resolution = data.get("resolution", {})
         agent_meta = data.get("agent_meta", {})
+        # A later full run must replace a preview, even for identical evidence.
+        if latest and latest.agent_meta.get("preview_only") and not agent_meta.get("preview_only"):
+            pending.update(status=Proposal.Status.SUPERSEDED)
+            latest = None
         if (resolution and latest and latest.resolution and latest.identity == identity(c)
                 and latest.status in (Proposal.Status.PENDING, Proposal.Status.CORRECTED, Proposal.Status.REJECTED)
                 and original == (latest.original if latest.status == Proposal.Status.PENDING else latest.saved)
@@ -442,6 +449,8 @@ class DirectoryReviewViewSet(viewsets.ViewSet):
             raise PermissionDenied()
         if item.status != Proposal.Status.PENDING:
             return Response({"detail":"Already reviewed. Refresh the queue."}, status=409)
+        if item.agent_meta.get("preview_only"):
+            return Response({"detail": "Pilot evidence is read-only. Run the main model before review."}, status=409)
         decision = data["decision"]
         field = item.field
         if item.resolution and decision == "accept":
